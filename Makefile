@@ -1,7 +1,7 @@
 SHELL = /bin/bash
 SRCTREE := $(CURDIR)
 TARGET_OUT_DIR := $(CURDIR)/out
-TOPTARGETS := all clean install clean_all pack_data
+TOPTARGETS := all clean install clean_all pack_data pack_rootfs
 TOPSUBDIRS := ipcamera
 
 export SOC_SEGMENT := $(shell echo $(CHIP_SEGMENT) | tr a-z A-Z)

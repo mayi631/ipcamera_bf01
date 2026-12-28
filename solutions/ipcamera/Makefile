@@ -19,6 +19,8 @@ endif
 endif
 BOOT_AI_OBJECT := $(ODIR)/app_ipcam_boot_ai.$(TARGET_MACHINE).$(SOC_NICK_NAME_LOWER).o
 BOOT_AI_MODE := $(ODIR)/.boot-ai-input-mode.$(TARGET_MACHINE).$(SOC_NICK_NAME_LOWER)
+VERSION_HEADER := $(ODIR)/bf01_version.h
+VERSION_OBJECTS := $(filter $(ODIR)/app_ipcam_main.% $(ODIR)/app_ipcam_wifi_link.%,$(OBJS))
 #
 INCS	+= -I$(CURDIR)/include
 INCS += -I$(APP_PREBUILT_DIR)/ffmpeg/include
@@ -51,7 +53,20 @@ all : $(SUBDIRS) $(TARGET)
 $(BOOT_AI_OBJECT): CFLAGS += -DBF01_BOOT_AI_TEST_INPUT=$(BF01_BOOT_AI_TEST_INPUT)
 
 $(SUBDIRS) :
-	$(MAKE) -C $@ $(MAKECMDGOALS)
+	$(MAKE) -C $@
+
+$(VERSION_OBJECTS): $(VERSION_HEADER)
+$(VERSION_OBJECTS): CFLAGS += -I$(ODIR)
+
+$(VERSION_HEADER): $(SRCTREE)/VERSION FORCE_VERSION
+	$(Q)mkdir -p $(dir $@)
+	$(Q)version=$$(LC_ALL=C awk 'NR == 1 && length <= 64 && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/ { version = $$0 } \
+		END { if (NR != 1 || version == "") exit 1; print version }' "$<") || \
+		{ echo 'Invalid VERSION: expected one MAJOR.MINOR.PATCH line (max 64 bytes)' >&2; exit 1; }; \
+	printf '#define BF01_FIRMWARE_VERSION "%s"\n' "$$version" > "$@.tmp" && \
+	if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
+
+.PHONY: FORCE_VERSION
 
 $(ODIR)/%.$(TARGET_MACHINE).$(SOC_NICK_NAME_LOWER).o : $(SDIR)/%.c $(SRCTREE)/.config $(SRCTREE)/build/dep.mk
 	$(Q)mkdir -p $(dir $@)

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "app_ipcam_event.h"
 #include "app_ipcam_settings.h"
@@ -302,6 +303,27 @@ int app_settings_sync_boot(void)
 
 int app_settings_init(void)
 {
+    if (getenv("BF01_ROOTFS_BOOT") && !strcmp(getenv("BF01_ROOTFS_BOOT"), "1")) {
+        struct timespec started, now;
+        if (clock_gettime(CLOCK_MONOTONIC, &started))
+            return errno;
+        char pending_path[PATH_MAX];
+        int pending = app_settings_path(pending_path, sizeof(pending_path));
+        if (pending == ENODEV)
+            fprintf(stderr, "[settings] rootfs application running; waiting for persistent configuration, not using factory policy\n");
+        while (pending == ENODEV) {
+            if (!access("/run/bf01-poweroff/requested", F_OK))
+                return ECANCELED;
+            if (clock_gettime(CLOCK_MONOTONIC, &now))
+                return errno;
+            if (now.tv_sec - started.tv_sec >= 30)
+                return ETIMEDOUT;
+            usleep(50000);
+            pending = app_settings_path(pending_path, sizeof(pending_path));
+        }
+        if (pending)
+            return pending;
+    }
     cJSON *settings = NULL;
     int error = app_settings_load(&settings);
     char path[PATH_MAX] = "";

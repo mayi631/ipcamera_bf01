@@ -23,6 +23,7 @@
 #include "app_ipcam_event.h"
 #include "app_ipcam_settings.h"
 #include "app_ipcam_power_guard.h"
+#include "bf01_version.h"
 
 /**************************************************************************
  *                              M A C R O S                               *
@@ -269,6 +270,10 @@ static int app_ipcam_Init(void)
 
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts(BF01_FIRMWARE_VERSION);
+        return EXIT_SUCCESS;
+    }
     if (argc == 2 && !strcmp(argv[1], "--wifi-sync-time"))
         return app_ipcam_Wifi_SyncClock();
     if (argc == 2 && !strcmp(argv[1], "--wifi-service"))
@@ -318,7 +323,10 @@ int main(int argc, char *argv[])
         return app_settings_show() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     if (argc == 2 && !strcmp(argv[1], "--settings-sync-boot"))
         return app_settings_sync_boot() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-    APP_CHK_RET(app_settings_init(), "load unified APP settings");
+    fprintf(stderr, "[app-startup] firmware_version=%s\n", BF01_FIRMWARE_VERSION);
+    int rootfs_boot = getenv("BF01_ROOTFS_BOOT") && !strcmp(getenv("BF01_ROOTFS_BOOT"), "1");
+    if (!rootfs_boot)
+        APP_CHK_RET(app_settings_init(), "load unified APP settings");
 #ifdef AUDIO_SUPPORT
     APP_CHK_RET(app_ipcam_Audio_SpeakerDisable(), "disable speaker before startup");
 #endif
@@ -340,13 +348,20 @@ int main(int argc, char *argv[])
 
 #ifdef BF01_BOOT_CAPTURE
     int boot_ai_enabled = 1;
-    APP_CHK_RET(app_ipcam_Capture_LoadAiEnabled(&boot_ai_enabled), "load boot AI switch");
-    fprintf(stderr, "[boot-ai] recognition=%s\n", boot_ai_enabled ? "enabled" : "disabled");
     APP_CHK_RET(app_ipcam_BootTimestampLockIpc(), "lock camera IPC");
     APP_CHK_RET(app_ipcam_Msg_Init(), "init early Msg");
     APP_CHK_RET(app_ipcam_MsgAnonInit(), "init early MsgAnon");
     APP_CHK_RET(app_ipcam_BootCapture_Init(), "init early RTOS capture receiver");
     APP_CHK_RET(app_ipcam_BootVideo_Init(), "init early RTOS video receiver");
+    if (rootfs_boot) {
+        struct timespec ready;
+        if (!clock_gettime(CLOCK_MONOTONIC, &ready))
+            fprintf(stderr, "[app-startup] early IPC ready uptime_ms=%llu; loading persistent policy next\n",
+                (unsigned long long)ready.tv_sec * 1000 + ready.tv_nsec / 1000000);
+        APP_CHK_RET(app_settings_init(), "load persistent APP settings after early IPC startup");
+    }
+    APP_CHK_RET(app_ipcam_Capture_LoadAiEnabled(&boot_ai_enabled), "load boot AI switch");
+    fprintf(stderr, "[boot-ai] recognition=%s\n", boot_ai_enabled ? "enabled" : "disabled");
     if (!live_only) {
         app_ipcam_BootTimestampPoll();
         int gate_result = 0;
@@ -370,6 +385,11 @@ int main(int argc, char *argv[])
         APP_CHK_RET(app_ipcam_BootVideo_Stop(), "discard boot video on camera recovery");
         fprintf(stderr, "[live] dedicated camera: no boot capture, recording or AI policy changes\n");
     }
+#endif
+
+#ifndef BF01_BOOT_CAPTURE
+    if (rootfs_boot)
+        APP_CHK_RET(app_settings_init(), "load persistent APP settings");
 #endif
 
     APP_CHK_RET(app_ipcam_Preview_Prepare(), "prepare integrated camera network");

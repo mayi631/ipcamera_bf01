@@ -27,9 +27,11 @@ static void app_ipcam_PowerGuard_RequestPoweroff(void)
     pid_t child;
     int status;
     int result;
-    const char *command = "/mnt/data/bf01-poweroff";
+    const char *command = "/app/bf01-poweroff";
     char *arguments[] = { "bf01-poweroff", NULL };
 
+    if (access(command, X_OK) != 0)
+        command = "/mnt/data/bf01-poweroff";
     if (access(command, X_OK) != 0)
         command = "/mnt/system/bf01-preview/bf01-poweroff";
     if (access(command, X_OK) != 0) {

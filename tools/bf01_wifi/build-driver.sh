@@ -7,6 +7,10 @@ CROSS=${3:?cross compiler prefix required}
 KERNEL=${BF01_KERNEL_BUILD:-$SDK/linux_5.10/build/cv1815ja_bf01_spinand}
 SOURCE="$SDK/osdrv/extdrv/wireless/realtek/atbm6461"
 test -s "$KERNEL/Module.symvers"
+if [ ! -s "$KERNEL/net/wireless/cfg80211.ko" ]; then
+    printf 'BF01 Wi-Fi: missing %s; build the selected SDK kernel modules first.\n' "$KERNEL/net/wireless/cfg80211.ko" >&2
+    exit 1
+fi
 mkdir -p "$OUTPUT"
 PRIVATE_SOURCE=$(mktemp -d "$OUTPUT/source.XXXXXX")
 tar -C "$SOURCE" --exclude=.git --exclude=driver_install --exclude='*.o' \
@@ -35,5 +39,10 @@ require_driver_feature apollo_sdio.c 'BF01 SDIO removal: transport stopped befor
 require_driver_feature apollo_sdio.c 'BF01 shutdown: removing host driver without waiting for firmware commands' 'shutdown independent of firmware replies'
 require_driver_feature apollo_sdio.c 'BF01 shutdown: transport quiesced before consumers stop' 'early transport shutdown before consumer teardown'
 make -C "$KERNEL" M="$PRIVATE_SOURCE" ARCH=arm CROSS_COMPILE="$CROSS" modules
+make -C "$PRIVATE_SOURCE" -f tools/Makefile CROSS_COMPILE="$CROSS" \
+    WIFI_INSTALL_DIR="$PRIVATE_SOURCE/driver_install" \
+    "$PRIVATE_SOURCE/driver_install/atbm_wifi_ctl"
 install -m 644 "$PRIVATE_SOURCE/hal_apollo/atbm6461_wifi_sdio.ko" "$OUTPUT/"
+install -m 755 "$PRIVATE_SOURCE/driver_install/atbm_wifi_ctl" "$OUTPUT/"
+install -m 644 "$KERNEL/net/wireless/cfg80211.ko" "$OUTPUT/"
 printf 'Candidate only; no device deployment or SDIO startup changes: %s\n' "$OUTPUT/atbm6461_wifi_sdio.ko"

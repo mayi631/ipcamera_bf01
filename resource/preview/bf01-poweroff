@@ -10,7 +10,8 @@ flock -n 7 || exit 0
 touch "$RUN/requested" /run/bf01-preview/supervisor.stop || exit 1
 LOG=$RUN/shutdown.log
 ARCHIVE=/mnt/data/diagnostics/poweroff
-if mkdir -p "$ARCHIVE" && [ -w "$ARCHIVE" ]; then
+if awk '$2 == "/mnt/data" && $4 ~ /(^|,)rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts &&
+    mkdir -p "$ARCHIVE" && [ -w "$ARCHIVE" ]; then
     [ ! -f "$ARCHIVE/latest.log" ] || mv -f "$ARCHIVE/latest.log" "$ARCHIVE/previous.log"
     LOG=$ARCHIVE/latest.log
 fi

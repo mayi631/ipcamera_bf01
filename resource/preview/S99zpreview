@@ -1,6 +1,7 @@
 #!/bin/sh
 
-BASE=/mnt/system/bf01-preview
+BASE=/app
+[ -x "$BASE/ipcamera" ] || BASE=/mnt/system/bf01-preview
 PREVIEW=$BASE/bf01-preview
 [ -x "$BASE/ipcamera" ] || exit 0
 case "$1" in

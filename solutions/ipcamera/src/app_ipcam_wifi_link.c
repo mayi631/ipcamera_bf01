@@ -23,6 +23,7 @@
 #include "app_ipcam_microphone.h"
 #include "app_ipcam_storage.h"
 #include "bf01_wifi_link.h"
+#include "bf01_version.h"
 #include "app_ipcam_event.h"
 #include "app_ipcam_settings.h"
 #include "app_ipcam_upload.h"
@@ -30,7 +31,6 @@
 #define WIFI_RUN "/run/ipcamera-wifi"
 #define WIFI_STATE "/mnt/data/ipcamera-wifi"
 #define WIFI_SOCKET WIFI_RUN "/control.sock"
-#define WIFI_VERSION "1.0.0"
 
 struct wifi_service {
     struct bf_wifi_sdio sdio;
@@ -421,7 +421,7 @@ static int storage_report(cJSON **value, int reporting)
         !strcmp(status.state, "ready") || !strcmp(status.state, "full") ||
         !strcmp(status.state, "formatting") ? "normal" : "error");
     cJSON_AddStringToObject(*value, "memory_format_status", status.format_status);
-    cJSON_AddStringToObject(*value, "firmware_version", WIFI_VERSION);
+    cJSON_AddStringToObject(*value, "firmware_version", BF01_FIRMWARE_VERSION);
     return 0;
 }
 
@@ -584,7 +584,8 @@ static int wifi_stream(void *context, const cJSON *request)
         return 2;
     int error = live_apply(service, request);
     int busy = error == EINPROGRESS || error == EBUSY || error == ENOENT || error == ECONNREFUSED || error == ETIMEDOUT;
-    int deferred = busy && cJSON_IsString(action) && !strcmp(action->valuestring, "start");
+    int deferred = busy && cJSON_IsString(action) &&
+        (!strcmp(action->valuestring, "start") || !strcmp(action->valuestring, "stop"));
     if (busy) {
         service->live_poll_after = wifi_clock(CLOCK_MONOTONIC) + 100;
         cJSON *copy = cJSON_Duplicate(request, 1);
@@ -715,7 +716,7 @@ static cJSON *service_status(struct wifi_service *service)
         return NULL;
     cJSON_AddNumberToObject(status, "pid", getpid());
     cJSON_AddStringToObject(status, "implementation", "ipcamera-production-sdio-v1");
-    cJSON_AddStringToObject(status, "firmware_version", WIFI_VERSION);
+    cJSON_AddStringToObject(status, "firmware_version", BF01_FIRMWARE_VERSION);
     cJSON_AddBoolToObject(status, "sdio_open", service->sdio.descriptor >= 0);
     cJSON_AddNumberToObject(status, "last_error", service->last_error);
     cJSON_AddNumberToObject(status, "peer_messages", service->peer_messages);

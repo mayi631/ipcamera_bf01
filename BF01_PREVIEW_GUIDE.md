@@ -1,5 +1,65 @@
 # BF01 拍照、MP4 录像与远程网络预览
 
+## 只读 rootfs 提前启动（2026-11-18）
+
+BF01 当前生产入口改为 `/app/auto.sh`，运行 `/app/ipcamera -i /app/param_config.ini`。
+应用、参数模板、AI 模型、动态库、证书和 Wi-Fi 辅助程序一起放入 rootfs 的 `/app`，
+不能只搬 ELF 而把其依赖留在 DATA。`/app` 不写运行状态，也不保存 APP 设置。
+
+启动顺序改为 `S00board → S09bf01 → S10auto_mount → S11bf01`。
+`S09bf01` 在 DATA 挂载前启动应用监督器，`S11bf01` 根据 `early-started` 去重；
+老镜像没有 `/app` 时仍可在 DATA 挂载后从原入口启动。
+rootfs 模式不再等待最多 8 秒的 Wi-Fi 控制 socket，Wi-Fi 在独立分支等待 DATA 可写后启动。
+本次没有改变 DATA 挂载、格式化恢复策略、分区大小、内核压缩或驱动配置。
+
+**程序加载和早期 IPC 不再依赖 DATA，但拍录策略仍必须读取已保存的 APP 参数。**
+应用先注册 RTOS 照片、视频接收端，再等待持久化配置挂载，最长 30 秒；没有挂载时不迁移、
+不生成默认配置、不用工厂 AI/时长覆盖用户设置。挂载后继续使用
+`/mnt/data/ipcamera-config/app-settings.json`（有 CFG 分区时仍优先 CFG）。
+只读、损坏配置及挂载超时明确失败，不将其假装成默认配置成功。
+因此不能把“应用进程已启动”当成“录像、AI 或直播已就绪”。
+
+先确认 SDK 的 `build/Makefile` 已应用 BSP 提交 `3fe4c9b` 中的 `0052` 补丁；
+仅同步 BSP 不会自动修改公共 build 仓库，否则 spinand 仍按 xz 打包。
+本机已补齐该补丁，按 `CONFIG_ROOTFS_FORMAT_OPTIMIZATION=y` 使用 gzip。
+在已同步 BF01 BSP 的 SDK 目录，同一 Bash 终端执行：
+
+```bash
+export SCENES=1
+source build/envsetup_soc.sh
+defconfig cv1815ja_bf01_spinand
+cd ipcamera_bf01
+make ipcamera
+make ipcamera install
+make ipcamera pack_rootfs
+```
+
+`make ipcamera install` 更新应用安装产物；`make ipcamera pack_rootfs` 会先执行安装，
+再打 rootfs 和升级包，不重打 DATA（升级包仍按 SDK 规则包含已有的其他分区镜像，
+不等于仅更新 rootfs 的专用升级包）。原 `make ipcamera pack_data` 仍会安装并打 rootfs、
+DATA 和升级包。BSP 的 `clean_rootfs.sh` 在每次 `pack_rootfs` 时安装最新 `/app`，
+缺少应用安装产物则报错，避免默默打出没有应用的早启镜像。
+DATA 打包不再清空 staging 或复制整套应用，已有参数、媒体和诊断目录不会被该脚本主动删除；
+但烧录 DATA 分区本身仍可能覆盖板上数据，需按升级工具的保留策略单独确认。
+本次需要更新 rootfs 镜像（按 A/B 升级流程选择目标槽），只 ADB 替换 `/mnt/data/ipcamera` 不会生效。
+无需为本次应用搬迁重新编译小核、内核或更改分区表。
+
+上板后检查：
+
+```sh
+readlink /proc/$(cat /run/bf01-preview/ipcamera.pid)/exe
+tr '\000' ' ' < /proc/$(cat /run/bf01-preview/ipcamera.pid)/cmdline
+cat /run/bf01-preview/boot.log
+grep -E 'app-startup|settings|boot-ai|production control ready' /run/bf01-preview/service.log
+/app/bf01-wifi settings
+```
+
+预期路径为 `/app/ipcamera`，命令行参数为 `/app/param_config.ini`。
+`boot.log` 中的监督器启动时间、`service.log` 中的 early IPC 时间和 settings 加载顺序用于核对
+DATA 挂载前是否已经运行；实际耗时收益必须烧录后冷启动测量，不能由编译通过推断。
+后文 `/mnt/data` 命令为旧 DATA 布局示例；新镜像的程序和脚本命令请改用 `/app`，
+可写配置和 SD 媒体路径保持不变。现场调试需要替换二进制时，不要直接写只读 `/app`。
+
 2026-11-05 新增大核优先识别门控：小核准备 640×640 帧，大核 TPU 判定通过后才允许
 原拍录落盘流程继续；失败或超时停录、不落盘。当前版本以 `BF01_BOOT_AI_GUIDE.md`
 中的流程、内存安全前提及 `completed` 状态为准，本文旧 `awaiting_ai` 描述保留作历史记录。

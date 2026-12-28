@@ -54,6 +54,10 @@ start_clock()
 case "${1:-status}" in
     start)
         check_shutdown
+        awk '$2 == "/mnt/data" && $4 ~ /(^|,)rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts || {
+            echo 'DATA is not mounted writable; production Wi-Fi state must remain persistent' >&2
+            exit 1
+        }
         mkdir -p "$RUN"
         chmod 700 "$RUN"
         exec 8>"$RUN/start.lock"

@@ -4,6 +4,16 @@
 
 依据 `WIFI模块通讯/主控与WIFI属性联动协议.md`、`WIFI模块通讯/主控联调测试例子.md` 重新实现。
 
+## 直播停止确认（2026-11-19）
+
+`stream stop` 与 start 共用异步确认机制：后端仍在停止时保持原指令 ID，
+通信核心按现有 100ms 轮询间隔复查，后端确认停止完成才发送原 ID 的 ACK0，
+不再先回 ACK2 后等待 Wi-Fi 3 秒重发。停止失败返回 ACK1；沿用 2500ms
+等待预算，超时返回 ACK2，后续同 ID、同内容可重试，不提前确认成功。
+重复指令的缓存、冲突校验和 ACK 传输重试继续沿用原逻辑。
+本次不改变 RTSP 停流、连接复用、抓拍、AI、水印或 DATA/rootfs 启动策略。
+修改同时涉及通信核心及正式服务回调，需要重新编译应用并更新 rootfs 才会上板生效。
+
 ## 统一参数文件（2026-11-17）
 
 APP可变参数的唯一生效文件已统一为 `/mnt/data/ipcamera-config/app-settings.json`（有真实CFG挂载时为 `/mnt/cfg/ipcamera/app-settings.json`），详见仓库根目录 `APP_SETTINGS.md`。新增 `bf01-wifi settings` / `ipcamera --settings-show` 查看同一份配置；音量、麦克风硬件设置、播放恢复和录音PCM策略也直接读取该文件，不再各存一份。旧 `event-policy.json`、`speaker-volume`、`microphone-enabled` 仅在统一文件不存在时迁移一次，迁移后不再读取或更新。统一文件损坏时明确报错，不回退旧值。
@@ -107,6 +117,11 @@ make -C tools/bf01_wifi OUTPUT=/tmp/bf01-wifi-arm CC=/path/to/arm-linux-gnueabih
 ```sh
 bash tools/bf01_wifi/build-driver.sh /path/to/SDK /tmp/bf01-wifi-driver /path/to/arm-linux-gnueabihf-
 ```
+
+该脚本同时在隔离源码目录构建 `atbm_wifi_ctl`，并从所选内核构建目录提取
+`net/wireless/cfg80211.ko`，与新编译的 `atbm6461_wifi_sdio.ko` 一起输出。
+应用安装从这些构建产物组装 `install/wifi/`，不再依赖 SDK 的旧 `data/wifi/` 暂存文件。
+缺少内核 `cfg80211.ko` 时明确报错，需先构建所选 SDK 内核模块，不复用旧安装文件。
 
 驱动源码改动统一由 BSP 的 `patches/0042-osdrv--feat-wifi-add-bidirectional-host-integration.patch` 管理；SDK 必须先包含 2026-11-12 更新后的完整 0042。应用不再携带或自动应用驱动补丁。该补丁提供 Direct Buffer 有界确认、`0x083B` 接收队列，以及等待启动通知 1000ms、失败清理后间隔 1000ms 重试的后台 WSM 握手。WSM 未就绪时总线读写失败交回外层 worker；握手后的原生重试策略不变。
 

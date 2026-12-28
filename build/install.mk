@@ -20,6 +20,10 @@ define pack_param
 	@if [ -e $(OUTPUT_DIR)/param.bin ];then cp -rf $(OUTPUT_DIR)/param.bin $(APP_INSTALL_DIR)/; fi
 endef
 
+ifeq ($(CONFIG_RESOURCE_INSTALL_FBM_CV1815JA_BF01_GC4683),y)
+install: $(TARGET)
+endif
+
 install:
 	@mkdir -p $(APP_INSTALL_DIR)
 	@mkdir -p $(APP_INSTALL_DIR)/rawimages
@@ -27,22 +31,19 @@ install:
 	@install -m 600 $(APP_RESOURCE_DIR)/preview/capture.ini $(APP_INSTALL_DIR)/capture.ini
 ifeq ($(CONFIG_RESOURCE_INSTALL_FBM_CV1815JA_BF01_GC4683),y)
 	@test -n "$(OUTPUT_DIR)" || { echo 'BF01 install requires SDK OUTPUT_DIR' >&2; exit 1; }
+	@install -m 644 $(SRCTREE)/VERSION $(APP_INSTALL_DIR)/VERSION
+	@printf 'BF01 firmware version: %s\n' "$$(cat $(APP_INSTALL_DIR)/VERSION)"
 	@bash "$(SRCTREE)/tools/bf01_wifi/build-driver.sh" "$(TOP_DIR)" "$(TARGET_OUT_DIR)/bf01-wifi-driver" "$(CROSS_COMPILE)"
 	@mkdir -p $(APP_INSTALL_DIR)/wifi
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-wifi $(APP_INSTALL_DIR)/bf01-wifi
 	@install -m 644 $(APP_RESOURCE_DIR)/preview/bf01-boot-priority $(APP_INSTALL_DIR)/bf01-boot-priority
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-poweroff $(APP_INSTALL_DIR)/bf01-poweroff
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-sdio-up.sh $(APP_INSTALL_DIR)/wifi/bf01-sdio-up.sh
-	@install -m 755 $(TOP_DIR)/install/soc_cv1815ja_bf01_spinand/data/wifi/atbm_wifi_ctl $(APP_INSTALL_DIR)/wifi/
+	@install -m 755 $(TARGET_OUT_DIR)/bf01-wifi-driver/atbm_wifi_ctl $(APP_INSTALL_DIR)/wifi/
 	@install -m 644 $(TARGET_OUT_DIR)/bf01-wifi-driver/atbm6461_wifi_sdio.ko $(APP_INSTALL_DIR)/wifi/
-	@install -m 644 $(TOP_DIR)/install/soc_cv1815ja_bf01_spinand/data/wifi/cfg80211.ko $(APP_INSTALL_DIR)/wifi/
+	@install -m 644 $(TARGET_OUT_DIR)/bf01-wifi-driver/cfg80211.ko $(APP_INSTALL_DIR)/wifi/
 	@install -d "$(OUTPUT_DIR)/data/wifi"
 	@install -m 644 $(TARGET_OUT_DIR)/bf01-wifi-driver/atbm6461_wifi_sdio.ko "$(OUTPUT_DIR)/data/wifi/"
-	@install -m 755 $(TARGET) "$(OUTPUT_DIR)/data/ipcamera"
-	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-wifi "$(OUTPUT_DIR)/data/bf01-wifi"
-	@install -m 644 $(APP_RESOURCE_DIR)/preview/bf01-boot-priority "$(OUTPUT_DIR)/data/bf01-boot-priority"
-	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-poweroff "$(OUTPUT_DIR)/data/bf01-poweroff"
-	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-sdio-up.sh "$(OUTPUT_DIR)/data/wifi/bf01-sdio-up.sh"
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/auto.sh.example "$(OUTPUT_DIR)/data/auto.sh"
 	@install -m 600 $(APP_RESOURCE_DIR)/preview/boot_ai.ini $(APP_INSTALL_DIR)/boot_ai.ini
 	@install -m 600 $(APP_RESOURCE_DIR)/preview/cloud.ini $(APP_INSTALL_DIR)/cloud.ini
@@ -196,4 +197,7 @@ endif
 pack_data: install
 	@bash $(SRCTREE)/build_cvitek.sh pack_data cv1815ja_bf01_spinand
 
-.PHONY: install pack_data
+pack_rootfs: install
+	@bash $(SRCTREE)/build_cvitek.sh pack_rootfs cv1815ja_bf01_spinand
+
+.PHONY: install pack_data pack_rootfs

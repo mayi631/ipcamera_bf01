@@ -500,8 +500,7 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
                     link->stream_body[0] = '\0';
                 link->stream_retry_id = 0;
                 int streamed = link->ops.stream ? link->ops.stream(link->context, request) : 2;
-                if (streamed == EINPROGRESS && equals(item(request, "action"), "start") &&
-                    !link->stream_pending) {
+                if (streamed == EINPROGRESS && !link->stream_pending) {
                     link->stream_pending = cJSON_Duplicate(request, 1);
                     if (link->stream_pending) {
                         strcpy(link->stream_body, link->peer);

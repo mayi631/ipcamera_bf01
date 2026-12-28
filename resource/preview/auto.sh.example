@@ -1,9 +1,13 @@
 #!/bin/sh
 
-BASE=/mnt/data
+BASE=/app
+[ -x "$BASE/ipcamera" ] || BASE=/mnt/data
 [ -x "$BASE/ipcamera" ] || BASE=/mnt/system/bf01-preview
 [ -x "$BASE/ipcamera" ] || exit 0
 [ ! -e /run/bf01-poweroff/requested ] || exit 0
+if [ "$BASE" = /app ]; then
+    export BF01_ROOTFS_BOOT=1
+fi
 MODE=off
 CFG=/mnt/cfg/bf01-preview
 if ! awk '$2 == "/mnt/cfg" { found = 1 } END { exit !found }' /proc/mounts; then
@@ -26,6 +30,8 @@ printf '%s\n' "$$" > /run/bf01-preview/supervisor.pid
 rm -f /run/bf01-preview/supervisor.stop
 export BF01_WIFI_MODE=$MODE
 export LD_LIBRARY_PATH="$BASE/lib:/lib:/usr/lib:/lib/arm-linux-gnueabihf:/lib/3rd:/mnt/system/lib:/mnt/system/usr/lib:${LD_LIBRARY_PATH-}"
+read -r START_UPTIME REST < /proc/uptime
+echo "[app-startup uptime=${START_UPTIME}s] bundle=$BASE rootfs_boot=${BF01_ROOTFS_BOOT:-0}"
 CAMERA_PID=
 WIFI_PID=
 shutdown_camera()
@@ -38,23 +44,35 @@ shutdown_camera()
     exit 0
 }
 trap shutdown_camera TERM INT
-if [ -x "$BASE/bf01-wifi" ] && [ "$MODE" != ap ]; then
+if [ -x "$BASE/bf01-wifi" ]; then
     (
         exec 6>&-
+        if [ "${BF01_ROOTFS_BOOT:-0}" = 1 ]; then
+            while ! awk '$2 == "/mnt/data" && $4 ~ /(^|,)rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts; do
+                [ ! -f /run/bf01-preview/supervisor.stop ] && [ ! -e /run/bf01-poweroff/requested ] || exit 0
+                sleep 0.05
+            done
+            if [ -f "$CFG/mode" ]; then
+                read -r MODE < "$CFG/mode" || exit 1
+            fi
+        fi
+        case "$MODE" in off|sta) ;; ap) exit 0 ;; *) exit 1 ;; esac
         while [ ! -f /run/bf01-preview/supervisor.stop ] && [ ! -e /run/bf01-poweroff/requested ]; do
             "$BASE/bf01-wifi" start >>/run/bf01-preview/wifi-start.log 2>&1 </dev/null
             sleep 10
         done
     ) &
     WIFI_PID=$!
-    read -r WAIT_UPTIME REST < /proc/uptime
-    WAIT_DEADLINE=$((${WAIT_UPTIME%%.*} + 8))
-    while [ ! -S /run/ipcamera-wifi/control.sock ]; do
-        [ ! -e /run/bf01-poweroff/requested ] || shutdown_camera
+    if [ "${BF01_ROOTFS_BOOT:-0}" != 1 ] && [ "$MODE" != ap ]; then
         read -r WAIT_UPTIME REST < /proc/uptime
-        [ "${WAIT_UPTIME%%.*}" -lt "$WAIT_DEADLINE" ] || break
-        sleep 0.05
-    done
+        WAIT_DEADLINE=$((${WAIT_UPTIME%%.*} + 8))
+        while [ ! -S /run/ipcamera-wifi/control.sock ]; do
+            [ ! -e /run/bf01-poweroff/requested ] || shutdown_camera
+            read -r WAIT_UPTIME REST < /proc/uptime
+            [ "${WAIT_UPTIME%%.*}" -lt "$WAIT_DEADLINE" ] || break
+            sleep 0.05
+        done
+    fi
 fi
 while [ ! -f /run/bf01-preview/supervisor.stop ] && [ ! -e /run/bf01-poweroff/requested ]; do
     if [ -e /run/bf01-preview/boot-camera-started ]; then
