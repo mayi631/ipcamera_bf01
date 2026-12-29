@@ -13,6 +13,8 @@ all: $(OUTPUT)/libbf01_wifi_link.a
 $(OUTPUT)/libbf01_wifi_link.a: $(OBJECTS)
 	$(AR) rcs $@ $^
 
+$(OUTPUT)/wifi_link.o: $(ROOT)/solutions/ipcamera/include/app_ipcam_playback.h
+
 $(OUTPUT)/wifi_%.o: $(ROOT)/solutions/ipcamera/src/bf01_wifi_%.c $(ROOT)/solutions/ipcamera/include/bf01_wifi_link.h
 	@mkdir -p $(OUTPUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@

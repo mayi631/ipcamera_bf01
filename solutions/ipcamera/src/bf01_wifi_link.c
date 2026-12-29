@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "bf01_wifi_link.h"
+#include "app_ipcam_playback.h"
 
 #define WIFI_QUEUE 8U
 #define WIFI_CACHE 8U
@@ -406,6 +407,31 @@ static int receive_part(struct bf_wifi_link *link, const cJSON *request, uint64_
     return 0;
 }
 
+static int handle_beep(struct bf_wifi_link *link, const cJSON *request, cJSON *ack)
+{
+    const cJSON *action = item(request, "action");
+    const cJSON *sound = item(request, "soundId");
+    int query = equals(action, "status");
+    if (equals(action, "play")) {
+        if (!integer(sound, 1, APP_BEEP_MAX_ID))
+            return 1;
+    } else if ((!query && !equals(action, "stop")) || sound) {
+        return 1;
+    }
+    if (!link->ops.beep)
+        return 2;
+    cJSON *status = NULL;
+    int accepted = result(link->ops.beep(link->context, action->valuestring, sound ? sound->valueint : 0,
+        query ? &status : NULL));
+    if (!accepted && query) {
+        if (cJSON_IsObject(status) && cJSON_AddItemToObject(ack, "beep", status))
+            return 0;
+        accepted = 2;
+    }
+    cJSON_Delete(status);
+    return accepted;
+}
+
 static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64_t now)
 {
     memset(link->peer, 0, sizeof(link->peer));
@@ -490,6 +516,8 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
                 link->next_http = cJSON_Duplicate(request, 1);
                 accepted = link->next_http ? 0 : 2;
             }
+        } else if (equals(command, "beep")) {
+            accepted = handle_beep(link, request, ack);
         } else if (equals(command, "stream")) {
             if (!stream_valid(request, now))
                 accepted = 1;
@@ -532,7 +560,8 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
             cJSON_Delete(value);
         }
     }
-    if (cJSON_HasObjectItem(ack, "status") || cJSON_HasObjectItem(ack, "dps") || cJSON_HasObjectItem(ack, "stream")) {
+    if (cJSON_HasObjectItem(ack, "status") || cJSON_HasObjectItem(ack, "dps") ||
+        cJSON_HasObjectItem(ack, "stream") || cJSON_HasObjectItem(ack, "beep")) {
         cJSON_AddNumberToObject(ack, "result", accepted);
         error = serialize(ack, link->ack, sizeof(link->ack));
     } else {

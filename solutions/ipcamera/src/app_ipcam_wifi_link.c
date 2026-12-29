@@ -425,6 +425,42 @@ static int storage_report(cJSON **value, int reporting)
     return 0;
 }
 
+static int wifi_beep(void *context, const char *action, unsigned int sound_id, cJSON **status)
+{
+    (void)context;
+    cJSON *request = cJSON_CreateObject();
+    if (!request || !cJSON_AddStringToObject(request, "operation", "beep") ||
+        !cJSON_AddStringToObject(request, "action", action) ||
+        (sound_id && !cJSON_AddNumberToObject(request, "value", sound_id))) {
+        cJSON_Delete(request);
+        return 2;
+    }
+    cJSON *reply = NULL;
+    int error = app_ipcam_WifiCamera_Request(request, &reply);
+    cJSON_Delete(request);
+    int accepted = 2;
+    if (error && reply && (error == EACCES || error == EINVAL || error == ENOENT || error == ENOTSUP))
+        accepted = 1;
+    if (!error && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply, "available"))) {
+        accepted = 0;
+        if (status) {
+            const cJSON *busy = cJSON_GetObjectItemCaseSensitive(reply, "busy");
+            const cJSON *waiting = cJSON_GetObjectItemCaseSensitive(reply, "waiting_for_rtos");
+            const cJSON *sound = cJSON_GetObjectItemCaseSensitive(reply, "beep_id");
+            const cJSON *failure = cJSON_GetObjectItemCaseSensitive(reply, "playback_error");
+            *status = cJSON_CreateObject();
+            if (!*status || !cJSON_IsBool(busy) || !cJSON_IsBool(waiting) || !cJSON_IsNumber(sound) ||
+                !cJSON_IsNumber(failure) || !cJSON_AddBoolToObject(*status, "busy", cJSON_IsTrue(busy)) ||
+                !cJSON_AddBoolToObject(*status, "waiting", cJSON_IsTrue(waiting)) ||
+                !cJSON_AddNumberToObject(*status, "soundId", sound->valueint) ||
+                !cJSON_AddNumberToObject(*status, "error", failure->valueint))
+                accepted = 2;
+        }
+    }
+    cJSON_Delete(reply);
+    return accepted;
+}
+
 static int wifi_snapshot(void *context, const char *name, cJSON **value)
 {
     (void)context;
@@ -1001,7 +1037,8 @@ int app_ipcam_Wifi_Service(void)
         return EXIT_FAILURE;
     }
     struct bf_wifi_ops operations = { .receive = wifi_receive, .exchange = wifi_exchange,
-        .apply = wifi_apply, .snapshot = wifi_snapshot, .stream = wifi_stream, .completed = wifi_completed };
+        .apply = wifi_apply, .snapshot = wifi_snapshot, .stream = wifi_stream, .completed = wifi_completed,
+        .beep = wifi_beep };
     service.link = bf_wifi_create(&operations, &service);
     if (!service.link) {
         fclose(service.wire);

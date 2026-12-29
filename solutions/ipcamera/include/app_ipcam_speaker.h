@@ -1,6 +1,8 @@
 #ifndef APP_IPCAM_SPEAKER_H
 #define APP_IPCAM_SPEAKER_H
 
+#define APP_SPEAKER_DEFAULT_PERCENT 80
+
 struct app_speaker_state {
     unsigned int left_gain;
     unsigned int right_gain;

@@ -19,17 +19,22 @@
 #include <libswresample/swresample.h>
 #include "app_ipcam_audio.h"
 #include "app_ipcam_speaker.h"
+#include "app_ipcam_settings.h"
+#include "app_ipcam_boot_video.h"
 #include "cvi_audio.h"
 
-#define PLAYBACK_RATE 16000
-#define PLAYBACK_SAMPLES 320
+#define PLAYBACK_RATE AUDIO_SAMPLE_RATE_48000
+#define PLAYBACK_SAMPLES (PLAYBACK_RATE / 50)
 #define PLAYBACK_AO_CHN 1
-#define PLAYBACK_AMP_START_US 250000
+#define PLAYBACK_AMP_PRIME_FRAMES 13
 #define PLAYBACK_AMP_STOP_US 100000
 
 struct pcm_output {
     struct timespec started;
     uint64_t samples;
+    int16_t frame[PLAYBACK_SAMPLES];
+    int filled;
+    int volume;
 };
 
 static struct {
@@ -41,11 +46,36 @@ static struct {
     int cancel;
     int pending_fd;
     int error;
+    unsigned int beep_id;
+    int beep_volume;
+    int waiting;
 } playback = {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
     .wake = PTHREAD_COND_INITIALIZER,
     .pending_fd = -1
 };
+
+struct beep_settings {
+    int enabled;
+    int volume;
+    int master;
+};
+
+static int beep_load(struct beep_settings *config)
+{
+    cJSON *settings = NULL;
+    int error = app_settings_load(&settings);
+    if (error)
+        return error;
+    const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(settings, "beep_switch");
+    const cJSON *volume = cJSON_GetObjectItemCaseSensitive(settings, "beep_volume");
+    const cJSON *master = cJSON_GetObjectItemCaseSensitive(settings, "spk_vol");
+    config->enabled = !enabled || cJSON_IsTrue(enabled);
+    config->volume = volume ? volume->valueint : 100;
+    config->master = master ? master->valueint : APP_SPEAKER_DEFAULT_PERCENT;
+    cJSON_Delete(settings);
+    return 0;
+}
 
 static int interrupted(void *unused)
 {
@@ -78,24 +108,30 @@ static int64_t seek_audio(void *opaque, int64_t offset, int whence)
     return position < 0 ? AVERROR(errno) : position;
 }
 
-static int send_pcm(struct pcm_output *output, const uint8_t *buffer, int samples)
+static int send_pcm(struct pcm_output *output, const int16_t *buffer, int samples)
 {
     while (samples > 0) {
         if (interrupted(NULL))
             return AVERROR_EXIT;
-        int count = samples > PLAYBACK_SAMPLES ? PLAYBACK_SAMPLES : samples;
+        int space = PLAYBACK_SAMPLES - output->filled;
+        int count = samples > space ? space : samples;
+        memcpy(output->frame + output->filled, buffer, count * sizeof(*buffer));
+        output->filled += count;
+        buffer += count;
+        samples -= count;
+        if (output->filled < PLAYBACK_SAMPLES)
+            continue;
         AUDIO_FRAME_S frame = {0};
         frame.enBitwidth = AUDIO_BIT_WIDTH_16;
         frame.enSoundmode = AUDIO_SOUND_MODE_MONO;
-        frame.u32Len = count;
-        frame.u64VirAddr[0] = (CVI_U8 *)buffer;
+        frame.u32Len = PLAYBACK_SAMPLES;
+        frame.u64VirAddr[0] = (CVI_U8 *)output->frame;
         if (!output->samples && clock_gettime(CLOCK_MONOTONIC, &output->started))
             return AVERROR(errno);
         if (CVI_AO_SendFrame(0, PLAYBACK_AO_CHN, &frame, 200) != CVI_SUCCESS)
             return AVERROR(EIO);
-        output->samples += count;
-        buffer += count * sizeof(int16_t);
-        samples -= count;
+        output->samples += PLAYBACK_SAMPLES;
+        output->filled = 0;
     }
     return 0;
 }
@@ -103,12 +139,33 @@ static int send_pcm(struct pcm_output *output, const uint8_t *buffer, int sample
 static int send_silence(struct pcm_output *output, int frames)
 {
     int16_t silence[PLAYBACK_SAMPLES] = {0};
+    if (output->filled) {
+        int result = send_pcm(output, silence, PLAYBACK_SAMPLES - output->filled);
+        if (result < 0)
+            return result;
+    }
     for (int index = 0; index < frames; ++index) {
-        int result = send_pcm(output, (const uint8_t *)silence, PLAYBACK_SAMPLES);
+        int result = send_pcm(output, silence, PLAYBACK_SAMPLES);
         if (result < 0)
             return result;
     }
     return 0;
+}
+
+static void adjust_beep(struct pcm_output *output, int16_t *pcm, int count, int volume)
+{
+    if (volume == 100 && output->volume == 100)
+        return;
+    int ramp = count < PLAYBACK_SAMPLES ? count : PLAYBACK_SAMPLES;
+    for (int index = 0; index < count; ++index) {
+        if (index < ramp && output->volume != volume) {
+            int gain = output->volume * ramp + (volume - output->volume) * (index + 1);
+            pcm[index] = (int16_t)((int64_t)pcm[index] * gain / (100 * ramp));
+        } else {
+            pcm[index] = (int16_t)(pcm[index] * volume / 100);
+        }
+    }
+    output->volume = volume;
 }
 
 static int convert_pcm(struct pcm_output *output, SwrContext *resampler, AVFrame *frame)
@@ -124,7 +181,12 @@ static int convert_pcm(struct pcm_output *output, SwrContext *resampler, AVFrame
         return result;
     int count = swr_convert(resampler, &buffer, capacity,
         frame ? (const uint8_t **)frame->extended_data : NULL, frame ? frame->nb_samples : 0);
-    result = count < 0 ? count : send_pcm(output, buffer, count);
+    pthread_mutex_lock(&playback.mutex);
+    int volume = playback.beep_id ? playback.beep_volume : -1;
+    pthread_mutex_unlock(&playback.mutex);
+    if (volume >= 0 && count > 0)
+        adjust_beep(output, (int16_t *)buffer, count, volume);
+    result = count < 0 ? count : send_pcm(output, (int16_t *)buffer, count);
     av_freep(&buffer);
     return result < 0 ? result : count;
 }
@@ -146,10 +208,11 @@ static int receive_pcm(struct pcm_output *output, AVCodecContext *decoder, SwrCo
     return result == AVERROR(EAGAIN) || result == AVERROR_EOF ? 0 : result;
 }
 
-static void close_output(int *ao_enabled, int *channel_enabled)
+static int close_output(int *ao_enabled, int *channel_enabled)
 {
-    app_ipcam_Audio_SpeakerDisable();
+    int restore = *channel_enabled;
     if (*channel_enabled) {
+        app_ipcam_Audio_SpeakerDisable();
         usleep(PLAYBACK_AMP_STOP_US);
         CVI_AO_SetMute(0, CVI_TRUE, NULL);
         CVI_AO_ClearChnBuf(0, PLAYBACK_AO_CHN);
@@ -161,6 +224,7 @@ static void close_output(int *ao_enabled, int *channel_enabled)
         fprintf(stderr, "[audio] AO device shutdown: result=%d\n", result);
         *ao_enabled = 0;
     }
+    return restore ? app_ipcam_Speaker_Restore() : 0;
 }
 
 static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
@@ -231,7 +295,7 @@ static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
     }
     if (!*channel_enabled) {
         AIO_ATTR_S attr = {0};
-        attr.enSamplerate = AUDIO_SAMPLE_RATE_16000;
+        attr.enSamplerate = PLAYBACK_RATE;
         attr.enBitwidth = AUDIO_BIT_WIDTH_16;
         attr.enWorkmode = AIO_MODE_I2S_MASTER;
         attr.enSoundmode = AUDIO_SOUND_MODE_MONO;
@@ -244,7 +308,7 @@ static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
             if (CVI_AO_SetPubAttr(0, &attr) != CVI_SUCCESS || CVI_AO_Enable(0) != CVI_SUCCESS)
                 goto done;
             *ao_enabled = 1;
-            fprintf(stderr, "[audio] AO device enabled: retained until playback shutdown\n");
+            fprintf(stderr, "[audio] AO device enabled\n");
         }
         if (CVI_AO_EnableChn(0, PLAYBACK_AO_CHN) != CVI_SUCCESS)
             goto done;
@@ -260,8 +324,7 @@ static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
             goto done;
         }
         result = AVERROR(EIO);
-        if (CVI_AO_SetVolume(0, 32) != CVI_SUCCESS ||
-            CVI_AO_SetMute(0, CVI_FALSE, NULL) != CVI_SUCCESS)
+        if (CVI_AO_SetMute(0, CVI_FALSE, NULL) != CVI_SUCCESS)
             goto done;
         int volume_error = app_ipcam_Speaker_Restore();
         if (volume_error) {
@@ -279,14 +342,11 @@ static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
         result = app_ipcam_Audio_SpeakerSet(1);
         if (result < 0)
             goto done;
-        usleep(PLAYBACK_AMP_START_US);
-        if (interrupted(NULL)) {
-            result = AVERROR_EXIT;
+        result = send_silence(&output, PLAYBACK_AMP_PRIME_FRAMES);
+        if (result < 0)
             goto done;
-        }
-        fprintf(stderr, "[audio] speaker held on: AO and amplifier retained between prompts\n");
     }
-    fprintf(stderr, "[audio] playback started: 16000 Hz mono PCM\n");
+    fprintf(stderr, "[audio] playback started: %d Hz mono PCM\n", PLAYBACK_RATE);
     while (!interrupted(NULL)) {
         result = av_read_frame(format, packet);
         if (result < 0)
@@ -355,9 +415,46 @@ done:
     return result;
 }
 
+static int prepare_output(int *initialized, unsigned int beep_id)
+{
+#ifdef BF01_BOOT_CAPTURE
+    for (int attempt = 0; !app_ipcam_BootVideo_AudioReleased(); ++attempt) {
+        if (interrupted(NULL))
+            return AVERROR_EXIT;
+        if (attempt >= 800)
+            return AVERROR(ETIMEDOUT);
+        usleep(50000);
+    }
+#endif
+    pthread_mutex_lock(&playback.mutex);
+    playback.waiting = 0;
+    pthread_mutex_unlock(&playback.mutex);
+    if (beep_id) {
+        struct beep_settings config;
+        int error = beep_load(&config);
+        if (error)
+            return AVERROR(error);
+        if (!config.enabled || !config.volume || !config.master)
+            return AVERROR_EXIT;
+    }
+    if (interrupted(NULL))
+        return AVERROR_EXIT;
+#ifdef BF01_BOOT_CAPTURE
+    if (!*initialized) {
+        if (CVI_AUDIO_INIT() != CVI_SUCCESS)
+            return AVERROR(EIO);
+        *initialized = 1;
+    }
+#else
+    (void)initialized;
+#endif
+    return 0;
+}
+
 static void *playback_worker(void *unused)
 {
     (void)unused;
+    int initialized = 0;
     int ao_enabled = 0;
     int channel_enabled = 0;
     pthread_mutex_lock(&playback.mutex);
@@ -367,34 +464,50 @@ static void *playback_worker(void *unused)
         if (!playback.running)
             break;
         int descriptor = playback.pending_fd;
+        unsigned int beep_id = playback.beep_id;
         playback.pending_fd = -1;
         pthread_mutex_unlock(&playback.mutex);
-        int result = play_file(descriptor, &ao_enabled, &channel_enabled);
+        int result = prepare_output(&initialized, beep_id);
+        if (!result)
+            result = play_file(descriptor, &ao_enabled, &channel_enabled);
         close(descriptor);
-        if (result < 0)
-            close_output(&ao_enabled, &channel_enabled);
+        if (result < 0 || beep_id) {
+            int restore_error = close_output(&ao_enabled, &channel_enabled);
+            if (restore_error && (!result || result == AVERROR_EXIT))
+                result = AVERROR(restore_error);
+        }
         pthread_mutex_lock(&playback.mutex);
         playback.error = result == AVERROR_EXIT ? 0 : result;
         playback.busy = 0;
+        playback.waiting = 0;
+        playback.beep_id = 0;
         char message[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(result, message, sizeof(message));
-        fprintf(stderr, "[audio] playback finished: result=%d (%s)\n", result, message);
+        fprintf(stderr, "[audio] playback finished: beep=%u result=%d (%s)\n", beep_id, result, message);
     }
     if (playback.pending_fd >= 0) {
         close(playback.pending_fd);
         playback.pending_fd = -1;
     }
     playback.busy = 0;
+    playback.waiting = 0;
+    playback.beep_id = 0;
     pthread_mutex_unlock(&playback.mutex);
     close_output(&ao_enabled, &channel_enabled);
+#ifdef BF01_BOOT_CAPTURE
+    if (initialized)
+        CVI_AUDIO_DEINIT();
+#endif
     return NULL;
 }
 
 int app_ipcam_Playback_Start(void)
 {
+#ifndef BF01_BOOT_CAPTURE
     APP_PARAM_AUDIO_CFG_T *parameters = app_ipcam_Audio_Param_Get();
     if (!parameters->bInit || !parameters->bCaptureOnly)
         return -ENODEV;
+#endif
     pthread_mutex_lock(&playback.mutex);
     if (playback.running) {
         pthread_mutex_unlock(&playback.mutex);
@@ -423,13 +536,8 @@ void app_ipcam_Playback_Stop(void)
     app_ipcam_Audio_SpeakerDisable();
 }
 
-int app_ipcam_Playback_Play(const char *filename)
+static int queue_audio(const char *path, unsigned int beep_id, int volume)
 {
-    char path[PATH_MAX];
-    if (!filename || !realpath(filename, path))
-        return filename ? -errno : -EINVAL;
-    if (strncmp(path, "/mnt/data/", 10) && strncmp(path, "/mnt/sd/", 8))
-        return -EACCES;
     int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (descriptor < 0)
         return -errno;
@@ -444,6 +552,11 @@ int app_ipcam_Playback_Play(const char *filename)
         result = -EBUSY;
     if (!result) {
         playback.pending_fd = descriptor;
+        playback.beep_id = beep_id;
+        playback.beep_volume = volume;
+#ifdef BF01_BOOT_CAPTURE
+        playback.waiting = !app_ipcam_BootVideo_AudioReleased();
+#endif
         playback.busy = 1;
         playback.cancel = 0;
         playback.error = 0;
@@ -453,6 +566,87 @@ int app_ipcam_Playback_Play(const char *filename)
     if (result)
         close(descriptor);
     return result;
+}
+
+int app_ipcam_Playback_Play(const char *filename)
+{
+#ifdef BF01_BOOT_CAPTURE
+    (void)filename;
+    return -ENOTSUP;
+#else
+    char path[PATH_MAX];
+    if (!filename || !realpath(filename, path))
+        return filename ? -errno : -EINVAL;
+    if (strncmp(path, "/mnt/data/", 10) && strncmp(path, "/mnt/sd/", 8))
+        return -EACCES;
+    return queue_audio(path, 0, 100);
+#endif
+}
+
+int app_ipcam_Beep_Play(unsigned int id)
+{
+    if (id < 1 || id > APP_BEEP_MAX_ID)
+        return EINVAL;
+    struct beep_settings config;
+    int error = beep_load(&config);
+    if (error)
+        return error;
+    if (!config.enabled || !config.volume || !config.master)
+        return EACCES;
+    char path[32];
+    snprintf(path, sizeof(path), "/app/beep/%02u.mp3", id);
+    return -queue_audio(path, id, config.volume);
+}
+
+int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
+{
+    const cJSON *action = cJSON_GetObjectItemCaseSensitive(request, "action");
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(request, "value");
+    if (!cJSON_IsString(action))
+        return EINVAL;
+    const char *name = action->valuestring;
+    int error = 0;
+    int stop = !strcmp(name, "stop");
+    int volume = !strcmp(name, "volume");
+    if (!strcmp(name, "play")) {
+        if (!cJSON_IsNumber(value) || value->valuedouble != value->valueint)
+            return EINVAL;
+        error = app_ipcam_Beep_Play(value->valueint);
+    } else if (volume || !strcmp(name, "on") || !strcmp(name, "off")) {
+        if (volume && (!cJSON_IsNumber(value) || value->valuedouble != value->valueint ||
+            value->valueint < 0 || value->valueint > 100))
+            return EINVAL;
+        cJSON *changes = cJSON_CreateObject();
+        if (!changes)
+            return ENOMEM;
+        cJSON *field = volume ? cJSON_AddNumberToObject(changes, "beep_volume", value->valueint) :
+            cJSON_AddBoolToObject(changes, "beep_switch", !strcmp(name, "on"));
+        error = field ? app_settings_apply(changes) : ENOMEM;
+        cJSON_Delete(changes);
+        if (error)
+            return error;
+        stop = volume ? value->valueint == 0 : !strcmp(name, "off");
+    } else if (!stop && strcmp(name, "status"))
+        return EINVAL;
+    pthread_mutex_lock(&playback.mutex);
+    if (playback.beep_id && stop)
+        playback.cancel = 1;
+    if (playback.beep_id && volume)
+        playback.beep_volume = value->valueint;
+    cJSON_AddBoolToObject(reply, "available", playback.running);
+    cJSON_AddBoolToObject(reply, "busy", playback.busy);
+    cJSON_AddBoolToObject(reply, "waiting_for_rtos", playback.waiting);
+    cJSON_AddNumberToObject(reply, "beep_id", playback.beep_id);
+    cJSON_AddNumberToObject(reply, "playback_error", playback.error);
+    pthread_mutex_unlock(&playback.mutex);
+    struct beep_settings config;
+    int load_error = beep_load(&config);
+    if (!load_error) {
+        cJSON_AddBoolToObject(reply, "beep_switch", config.enabled);
+        cJSON_AddNumberToObject(reply, "beep_volume", config.volume);
+        cJSON_AddNumberToObject(reply, "spk_vol", config.master);
+    }
+    return !strcmp(name, "status") ? load_error : error;
 }
 
 void app_ipcam_Playback_Cancel(void)
@@ -526,6 +720,13 @@ void app_ipcam_Playback_Control(const char *query, char *response, unsigned int 
 #include <stdio.h>
 
 int app_ipcam_Playback_Start(void) { return 0; }
+int app_ipcam_Beep_Play(unsigned int id) { (void)id; return ENOTSUP; }
+int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
+{
+    (void)request;
+    (void)reply;
+    return ENOTSUP;
+}
 void app_ipcam_Playback_Stop(void) {}
 int app_ipcam_Playback_Play(const char *filename) { (void)filename; return -ENOTSUP; }
 void app_ipcam_Playback_Cancel(void) {}

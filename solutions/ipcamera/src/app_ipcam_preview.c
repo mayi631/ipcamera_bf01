@@ -234,7 +234,7 @@ int app_ipcam_Preview_Start(void)
     config.rtsp_port = rtsp->port;
     config.session = (unsigned int)session;
     config.video_ready = preview_video_ready;
-#ifdef BF01_AUDIO_DUPLEX
+#if defined(BF01_AUDIO_DUPLEX) && !defined(BF01_BOOT_CAPTURE)
     config.audio_control = app_ipcam_Playback_Control;
 #endif
     if (bf01_preview_start(&config) != 0) {

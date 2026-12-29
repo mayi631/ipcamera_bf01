@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "app_ipcam_wifi_camera.h"
+#include "app_ipcam_playback.h"
 #include "app_ipcam_stream.h"
 #include "app_ipcam_vi.h"
 #include "app_ipcam_boot_timestamp.h"
@@ -190,7 +191,9 @@ void app_ipcam_WifiCamera_Poll(void)
             cJSON_AddNumberToObject(reply, "datetime_policy_errno", app_ipcam_BootTimestampApplyPolicy());
 #endif
             error = 0;
-        } else if (!strcmp(operation->valuestring, "apply") && cJSON_IsString(setting))
+        } else if (!strcmp(operation->valuestring, "beep"))
+            error = app_ipcam_Beep_Control(request, reply);
+        else if (!strcmp(operation->valuestring, "apply") && cJSON_IsString(setting))
             error = camera_exposure(setting->valuestring, reply);
         else if (!strcmp(operation->valuestring, "stream"))
             error = app_ipcam_Stream_Apply(request, reply);

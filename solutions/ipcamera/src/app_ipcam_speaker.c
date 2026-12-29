@@ -175,11 +175,14 @@ int app_ipcam_Speaker_Restore(void)
     if (lock < 0)
         return errno;
     int error = speaker_load(&percent);
+    if (error == ENOENT) {
+        percent = APP_SPEAKER_DEFAULT_PERCENT;
+        error = 0;
+    }
     if (!error) {
         struct app_speaker_state state = {0};
         error = speaker_apply_locked(percent, &state, 0);
-    } else if (error == ENOENT)
-        error = 0;
+    }
     close(lock);
     return error;
 }

@@ -240,7 +240,7 @@ static int app_ipcam_Init(void)
 
     #ifdef AUDIO_SUPPORT
     #ifdef BF01_BOOT_CAPTURE
-    APP_PROF_LOG_PRINT(LEVEL_INFO, "RTOS owns MIC for the complete early video; Linux AI/AO disabled\n");
+    APP_PROF_LOG_PRINT(LEVEL_INFO, "RTOS owns MIC during early video; AO deferred until release\n");
     #else
     int audioResult = app_ipcam_Audio_Init();
     if (audioResult != CVI_SUCCESS) {
@@ -268,8 +268,40 @@ static int app_ipcam_Init(void)
     return CVI_SUCCESS;
 }
 
+static int beep_command(int argc, char *argv[])
+{
+    const char *action = argc ? argv[0] : "status";
+    int numeric = !strcmp(action, "play") || !strcmp(action, "volume");
+    if ((numeric && (argc != 2 || !*argv[1] || strlen(argv[1]) > 3 ||
+            strspn(argv[1], "0123456789") != strlen(argv[1]))) ||
+        (!numeric && (argc > 1 || (strcmp(action, "status") && strcmp(action, "on") &&
+            strcmp(action, "off") && strcmp(action, "stop"))))) {
+        fprintf(stderr, "Usage: ipcamera --beep {play 1-%d|volume 0-100|on|off|stop|status}\n", APP_BEEP_MAX_ID);
+        return EXIT_FAILURE;
+    }
+    cJSON *request = cJSON_CreateObject();
+    cJSON *reply = NULL;
+    int error = ENOMEM;
+    if (request && cJSON_AddStringToObject(request, "operation", "beep") &&
+        cJSON_AddStringToObject(request, "action", action) &&
+        (!numeric || cJSON_AddNumberToObject(request, "value", atoi(argv[1]))))
+        error = app_ipcam_WifiCamera_Request(request, &reply);
+    char *encoded = reply ? cJSON_PrintUnformatted(reply) : NULL;
+    if (encoded) {
+        puts(encoded);
+        cJSON_free(encoded);
+    }
+    if (error)
+        fprintf(stderr, "[beep] %s: %s (%d)\n", action, strerror(error), error);
+    cJSON_Delete(request);
+    cJSON_Delete(reply);
+    return error ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc >= 2 && !strcmp(argv[1], "--beep"))
+        return beep_command(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "--version")) {
         puts(BF01_FIRMWARE_VERSION);
         return EXIT_SUCCESS;
@@ -402,10 +434,8 @@ int main(int argc, char *argv[])
     /* init modules include <Peripheral; Sys; VI; VB; OSD; Venc; AI; Audio; etc.> */
     APP_CHK_RET(app_ipcam_Init(), "app_ipcam_Init");
 
-    #ifndef BF01_BOOT_CAPTURE
     if (app_ipcam_Playback_Start() != 0)
         fprintf(stderr, "[audio] playback unavailable; capture and preview remain enabled\n");
-    #endif
 
     /* create rtsp server */
     APP_CHK_RET(app_ipcam_Rtsp_Server_Create(), "create rtsp server");

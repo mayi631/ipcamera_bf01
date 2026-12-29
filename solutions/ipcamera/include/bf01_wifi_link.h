@@ -20,6 +20,7 @@ struct bf_wifi_ops {
     int (*stream)(void *context, const cJSON *request);
     int (*snapshot)(void *context, const char *name, cJSON **value);
     void (*completed)(void *context, const cJSON *request, const cJSON *reply);
+    int (*beep)(void *context, const char *action, unsigned int sound_id, cJSON **status);
 };
 
 struct bf_wifi_link *bf_wifi_create(const struct bf_wifi_ops *ops, void *context);

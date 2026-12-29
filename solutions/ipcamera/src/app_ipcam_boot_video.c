@@ -23,6 +23,7 @@ static uint32_t next_audio;
 static int have_next_audio;
 static int received;
 static int initialized;
+static int audio_released;
 static uint32_t ring_size;
 static uint32_t ring_paddr;
 
@@ -152,7 +153,13 @@ int app_ipcam_BootVideo_Init(void)
     if (result)
         return result;
     initialized = 1;
+    __atomic_store_n(&audio_released, 0, __ATOMIC_RELEASE);
     return 0;
+}
+
+int app_ipcam_BootVideo_AudioReleased(void)
+{
+    return __atomic_load_n(&audio_released, __ATOMIC_ACQUIRE);
 }
 
 void app_ipcam_BootVideo_UnInit(void)
@@ -357,6 +364,7 @@ int app_ipcam_BootVideo_Stop(void)
         have_next_audio = 0;
     }
     if (stopped_reply(&response_for_stop)) {
+        __atomic_store_n(&audio_released, 1, __ATOMIC_RELEASE);
         int error = exchange(BF01_VIDEO_RELEASE, &response_for_stop, 200);
         if (stopped_reply(&response_for_stop) && response_for_stop.state == BF01_VIDEO_RELEASED)
             return 0;

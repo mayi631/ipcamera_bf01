@@ -7,6 +7,7 @@
 int app_ipcam_BootVideo_Init(void);
 void app_ipcam_BootVideo_UnInit(void);
 int app_ipcam_BootVideo_Available(void);
+int app_ipcam_BootVideo_AudioReleased(void);
 int app_ipcam_BootVideo_GetSize(unsigned int *width, unsigned int *height);
 int app_ipcam_BootVideo_ReadFrame(unsigned char *buffer, size_t capacity,
     struct bf01_video_frame *frame, int timeout_ms);

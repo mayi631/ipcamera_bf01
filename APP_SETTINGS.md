@@ -35,12 +35,35 @@ rootfs 早启镜像的程序和模板位于只读 `/app`，但本文的可写参
 | `pir_record_dur` | 启动拍录任务 | APP允许-1/0/10/20/30；-1暂回退10秒，0保留现有不录像语义 |
 | `image_anti_flicker` | 相机 ISP 设置和启动恢复 | 当前相机在线时设置及读回，不在线时保留供启动恢复 |
 | `spk_vol` | DAC设置、状态查询、播放初始化后恢复 | 改音量，不主动开启功放或播放声音 |
+| `beep_switch` / `beep_volume` | 本地提示音开关和 PCM 音量 | 默认开启、100%；独立于 `mic_switch`，受总音量 `spk_vol` 限制 |
 | `mic_switch` | ADC设置、状态查询、RTOS/Linux两路PCM写AAC前的共同录音策略 | 设置和逐帧录音使用同一文件、同一把锁，关录音填等长零样本 |
 | `datetime_wm_switch` / `datetime_wm_format` | 首拍前启动缓存 + 现有时间戳IPC策略 | JSON与双槽缓存均保存、读回成功才接受；下次启动在小核首拍前读取；不新增直播水印 |
 | `pir_sens_level` / `pir_detect_intv` / `brand_wm_switch` | 设置预留 | 仅保存，不声称业务后端已实现 |
 | `status_led_switch` | 当前板型接收逻辑 | 保存，不声称已执行独立灯控制 |
 
 本地 `ipcamera --capture-config SECONDS CHANNEL` 也写该 JSON，不再写 `capture.ini`。时长仍兼容本地1–300秒；额外使用 `capture_enabled`、`capture_channel` 两个本地键。Wi-Fi协议仍只允许其原有时长枚举，不因本地能力扩展而放宽。后续APP下发的 `pir_record_dur` 会覆盖同一字段，不存在两份时长互相遮盖。
+
+## 本地提示音
+
+`make ipcamera pack_rootfs` 将 `resource/beep/` 中的 MP3 按编号安装到 `/app/beep/01.mp3` 至 `/app/beep/07.mp3`。对应关系：1 等待连接、2 正在连接 Wi-Fi、3 配网成功、4 配网失败、5 重置成功、6 电量低、7 狼的嚎叫声。Wi-Fi 可用独立的 `beep` 命令调用同一播放器，见[提示音播放对接](WIFI模块通讯/提示音播放对接.md)。播放不是持久化设置，不随全量 `set` 自动触发。
+
+相机主进程启动后，在板端以 root 用户执行：
+
+```sh
+export LD_LIBRARY_PATH=/app/lib:$LD_LIBRARY_PATH
+/app/ipcamera --beep on
+/app/ipcamera --beep volume 60
+/app/ipcamera --beep play 1
+/app/ipcamera --beep status
+/app/ipcamera --beep stop
+/app/ipcamera --beep off
+```
+
+开关、音量（整数 0–100）写入统一 JSON，设置成功后立即生效，重启保留。`off` 或音量设为 0 会取消等待和播放；`stop` 只停止本次。APP 的 `spk_vol` 仍控制 DAC，未配置时按 80 恢复。关闭提示音、提示音音量为 0 或总音量为 0 时拒绝新播放请求。
+
+提示音解码后以 48 kHz、16 位单声道输出，每帧 20 ms。`beep_volume` 线性调节 PCM 幅度，100% 时不额外放大或压峰；起播和调整音量时平滑过渡。
+
+主进程内可调用 `app_ipcam_Beep_Play(id)`。返回 0 仅表示异步受理；已有任务时返回 `EBUSY`。早期录像期间等待小核停止录音，最多约 40 秒，不抢占麦克风。`status` 返回 `waiting_for_rtos`、`busy`、`beep_id`、`playback_error` 等；播放或取消完成后释放音频输出并关闭功放。
 
 ## 旧数据迁移
 

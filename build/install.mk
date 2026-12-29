@@ -32,6 +32,14 @@ install:
 ifeq ($(CONFIG_RESOURCE_INSTALL_FBM_CV1815JA_BF01_GC4683),y)
 	@test -n "$(OUTPUT_DIR)" || { echo 'BF01 install requires SDK OUTPUT_DIR' >&2; exit 1; }
 	@install -m 644 $(SRCTREE)/VERSION $(APP_INSTALL_DIR)/VERSION
+	@install -d -m 755 "$(APP_INSTALL_DIR)/beep"
+	@set -e; for id in 01 02 03 04 05 06; do \
+		set -- "$(APP_RESOURCE_DIR)/beep/$${id}_"*.mp3; \
+		[ "$$#" = 1 ] && [ -s "$$1" ] || { echo "Expected one nonempty beep/$${id}_*.mp3" >&2; exit 1; }; \
+		install -m 644 "$$1" "$(APP_INSTALL_DIR)/beep/$$id.mp3"; \
+	done
+	@test -s "$(APP_RESOURCE_DIR)/beep/狼的嚎叫声.mp3"
+	@install -m 644 "$(APP_RESOURCE_DIR)/beep/狼的嚎叫声.mp3" "$(APP_INSTALL_DIR)/beep/07.mp3"
 	@printf 'BF01 firmware version: %s\n' "$$(cat $(APP_INSTALL_DIR)/VERSION)"
 	@bash "$(SRCTREE)/tools/bf01_wifi/build-driver.sh" "$(TOP_DIR)" "$(TARGET_OUT_DIR)/bf01-wifi-driver" "$(CROSS_COMPILE)"
 	@mkdir -p $(APP_INSTALL_DIR)/wifi

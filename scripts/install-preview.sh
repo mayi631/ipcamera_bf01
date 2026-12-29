@@ -51,6 +51,10 @@ DEST="$ROOTFS/app"
 [ ! -L "$DEST" ] || { echo 'Refusing a symlink at /app' >&2; exit 1; }
 install -d -m 755 "$DEST" "$ROOTFS/usr/bin"
 install -m 644 "$SOURCE/VERSION" "$DEST/VERSION"
+install -d -m 755 "$DEST/beep"
+for id in 01 02 03 04 05 06 07; do
+    install -m 644 "$SOURCE/beep/$id.mp3" "$DEST/beep/"
+done
 install -m 755 "$SOURCE/ipcamera" "$SOURCE/bf01_atbm_ap" "$SOURCE/bf01-preview" "$DEST/"
 install -m 755 "$SOURCE/bf01-poweroff" "$DEST/"
 install -m 644 "$SOURCE/param_config.ini" "$DEST/param_config.ini"

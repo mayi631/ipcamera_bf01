@@ -41,6 +41,8 @@ static int value_valid(const cJSON *field)
         return integer(field, 0, 2);
     if (!strcmp(field->string, "spk_vol"))
         return integer(field, 0, 100) && field->valueint % 5 == 0;
+    if (!strcmp(field->string, "beep_volume"))
+        return integer(field, 0, 100);
     if (!strcmp(field->string, "image_anti_flicker"))
         return choice(field, "off", "50Hz", "60Hz");
     if (!strcmp(field->string, "datetime_wm_format"))
@@ -49,7 +51,7 @@ static int value_valid(const cJSON *field)
         !strcmp(field->string, "squirrel_detect_switch") || !strcmp(field->string, "other_detect_switch") ||
         !strcmp(field->string, "brand_wm_switch") || !strcmp(field->string, "datetime_wm_switch") ||
         !strcmp(field->string, "mic_switch") || !strcmp(field->string, "status_led_switch") ||
-        !strcmp(field->string, "capture_enabled"))
+        !strcmp(field->string, "beep_switch") || !strcmp(field->string, "capture_enabled"))
         return cJSON_IsBool(field);
     return 0;
 }
