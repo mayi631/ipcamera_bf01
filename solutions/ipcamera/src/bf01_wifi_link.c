@@ -516,6 +516,8 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
                 link->next_http = cJSON_Duplicate(request, 1);
                 accepted = link->next_http ? 0 : 2;
             }
+        } else if (equals(command, "bird_result") && link->ops.bird_result) {
+            accepted = result(link->ops.bird_result(request));
         } else if (equals(command, "beep")) {
             accepted = handle_beep(link, request, ack);
         } else if (equals(command, "stream")) {

@@ -13,19 +13,21 @@
 | 宏值 | 模型输入 | 其余流程 |
 | --- | --- | --- |
 | `0` | RTOS 发布的 `VPSS(1,1)` 640×640 RGB planar 帧 | 正式上电拍照、RAM 录像、TPU 门控及 SD 落盘 |
-| `1` | `boot_ai.ini` 的 `test_image` 指定的预处理图片 | 仍等待真实 RTOS READY、检查 ION 隔离、真实 TPU 推理，再确认通过或拒绝 |
+| `1` | `boot_ai.ini` 的 `test_image`、`test_image_2`、`test_image_3` 三个不同文件 | 仍等待真实 RTOS READY、检查 ION 隔离、真实 TPU 推理，再确认通过或拒绝 |
 
 测试模式不修改模型、置信度、pipeline、编解码、40 MiB ION，也不强制通过。
 只替换识别输入，不把测试图片伪装成摄像头 JPEG/录像；落盘的三张照片和 MP4
 仍来自真实摄像头。正式流程不需要屏幕，屏幕只影响人工查看构图，不影响直接送帧。
 
-先在 SDK 根目录生成两个输入，主机需要 Python 3 和 Pillow：
+先在 SDK 根目录生成三个输入，第三张用自备负样本，主机需要 Python 3 和 Pillow：
 
 ```sh
 python3 ipcamera_bf01/scripts/prepare-boot-ai-image.py \
     ambquinn-parrot-8368951_1920.png /tmp/boot_ai_test/input_1.rgbp
 python3 ipcamera_bf01/scripts/prepare-boot-ai-image.py \
     gruendercoach-parakeet-10074499_1920.jpg /tmp/boot_ai_test/input_2.rgbp
+python3 ipcamera_bf01/scripts/prepare-boot-ai-image.py \
+    negative.jpg /tmp/boot_ai_test/input_3.rgbp
 ```
 
 工具等比例缩放并居中到 640×640，填充值 114，输出 RGB 平面 uint8，长度严格为
@@ -40,28 +42,26 @@ python3 ipcamera_bf01/scripts/prepare-boot-ai-image.py \
 make -C ipcamera_bf01 ipcamera -j4 BF01_BOOT_AI_TEST_INPUT=1
 ```
 
-把 `ipcamera_bf01/out/ipcamera/ipcamera` 部署为 `/mnt/data/ipcamera`，两个 `.rgbp`
-部署到 `/mnt/data/boot_ai_test/`。配置保持现有 `model/confidence/class_id/timeout_ms`，
+将测试版程序和三个 `.rgbp` 打入测试镜像，图片放在程序同目录的 `boot_ai_test/` 下。配置保持现有 `model/confidence/class_id/timeout_ms`，
 只增加或切换：
 
 ```ini
 [boot_ai]
 model = yolov5s_cv181x_bf16.cvimodel
 confidence = 0.25
-class_id = -1
+class_id = 0
 timeout_ms = 12000
 test_image = boot_ai_test/input_1.rgbp
+test_image_2 = boot_ai_test/input_2.rgbp
+test_image_3 = boot_ai_test/input_3.rgbp
 ```
 
 相对路径相对于应用所在目录；`/mnt/cfg/ipcamera/boot_ai.ini` 若存在，仍优先于应用
-目录内配置。每个测试输入分别重启一次；RTOS 启动缓存与门控是一次性的，不能在同次
+目录内配置。每组三帧重启一次；RTOS 启动缓存与门控是一次性的，不能在同次
 启动完成后直接重跑应用来代表新一轮上电流程。图片缺失、长度不符或读取失败，均拒绝
 并停录，不回退到镜头输入。不要同时启动会消费 `/dev/ipcm_anon` 的 `alios_cli`。
 
-检查 `/run/ipcamera-ai/status.ini` 的 `input_source=file_test`、实际 `test_image`、
-得分与 `storage_allowed`，以及 `/run/ipcamera-capture/status.ini` 的任务结果；
-服务日志位于 `/run/bf01-preview/service.log`。通过应新增三张 JPEG 和十秒 H.265/AAC
-MP4；未检出及异常应不新增 SD 媒体。
+检查 `/run/ipcamera-ai/status.ini` 的 `input_source=file_test`、`processed`、`bird_votes` 和 `storage_allowed`，以及 `/run/ipcamera-ai/result.json` 的三帧 PTS、得分和阈值。任务结果见 `/run/ipcamera-capture/status.ini`。本地通过后应新增三张 JPEG；启用录像且云端确认具体鸟种后才发布 MP4。未通过本地门控时不新增 SD 媒体。
 
 测试后恢复正式模式，必须重新构建并部署应用，不是只改 INI：
 
@@ -71,8 +71,7 @@ make -C ipcamera_bf01 ipcamera -j4 BF01_BOOT_AI_TEST_INPUT=0
 
 Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版本显式指定 `0`。
 正式二进制完全排除文件输入分支，忽略 `test_image`，状态显示 `input_source=vpss_1_1`。
-本次改动不需要重刷 RTOS、内核或 FIP。两张鸟图仅用于功能联调，不等于完成模型精度、
-负样本误检率或所有鸟类覆盖率验收；模型两个类别的具体标签仍需确认。
+三帧版使用 AI IPC v2，需要成套更新 `yoc.bin` 和 rootfs，不能仅替换旧小核上的应用。测试图仅用于功能联调，不等于完成模型精度验收。
 
 ## 运行顺序
 
@@ -81,10 +80,10 @@ Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版
   ├─ VPSS-GRP0 → 原有三路预览编码
   ├─ 软件 Get/Send → VPSS-GRP1
   │    ├─ CHN0 1920×1440 NV21 → VENC3 JPEG → 三张照片缓存在 RAM
-  │    └─ CHN1 640×640 RGB planar → 第三张照片对应帧缓存在 RAM
+  │    └─ CHN1 640×640 RGB planar → 三张照片各自对应一帧，缓存在 RAM
   └─ bind → VPSS-GRP2 CHN0 1920×1440 → bind → VENC4 → 音视频 RAM 环形缓存
-大核 Linux 驱动/IPC 就绪 → 应用优先获取 640×640 帧 → TPU 识别
-  ├─ 通过并获小核确认 → 初始化预览/存储业务 → 保存照片、续录并发布 MP4
+大核 Linux 驱动/IPC 就绪 → 加载一次模型 → TPU 依次推理三帧
+  ├─ ≥2 票并获小核确认 → 上传三图、续录 → 云端确认具体鸟种后发布 MP4，否则丢弃录像
   └─ 未检出/异常/超时 → 通知小核停录、丢弃缓存 → 不启动 SD 媒体落盘业务
 ```
 
@@ -94,25 +93,21 @@ Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版
 
 沿用早期录像的 H.265/30fps/16kHz 单声道音频；按图拆出独立 GRP2 录像通路，
 不顺带将既有 H.265 改为 H.264。通过前只在 RAM 中编码缓存，不写 SD。
-原预览分支不重新设计。识别未通过时本次启动的应用退出，不持续重试推理。
+原预览分支不重新设计。识别未通过时不持续重试推理，保留直播控制服务。
 
 ## 图像交接
 
 - 新增 `VPSS(1,1)`：640×640、RGB planar、8bit、depth=1、独立 VB pool。
 - 1920×1440 等比例缩放到 640×480，居中补边，上下各 80 行，RGB 补边值 114。
   不拉伸原图，不从 JPEG 或 SD 文件取图。
-- 小核在送帧前及 prime/前两张照片后非阻塞取走已有识别输出，避免队列积压，
-  也不要求预热 prime 必须立即产出 RGB 帧；最终帧严格校验 PTS 与本次送帧一致。
-  第三张 JPEG 完整接收后，将同次送帧产生的 RGB 输出按 stride 逐行复制到连续 RTOS
-  保留堆，做缓存同步，释放 VPSS 帧并关闭识别通道。
+- 小核在送帧前清理旧输出。每张 JPEG 完整接收后，核对 RGB 与 VI 的 PTS，按 stride 逐行复制到独立 RTOS 缓冲，做缓存同步并释放 VPSS 帧。最后一帧完成后关闭识别通道并发布 READY。大核校验三块地址不重叠、PTS 递增，上传入队前逐一与 JPEG PTS 比对。
 - 大核通过 IPC 端口 4 获取物理地址/尺寸/PTS，映射后直接按 `/255` 写入模型的
   FP32 NCHW 输入，不再 JPEG 编码/解码，不二次缩放。
 - 严格检查输入 `[1,3,640,640]`、单 FP32 输出 `[1,25200,7,1]` 或等价三维输出。
   RGB、归一化和已解码 YOLOv5 输出仍沿用此前图片测试假设，需模型作者确认。
   VPSS 硬件缩放与 CPU 示例不保证逐像素一致，颜色/画质仍需实图回归。
 
-新增 RGB VB pool 3 块、GRP2 1920×1440 NV21 VB pool 3 块及一帧 RGB 副本，
-不计对齐约增加 16.55 MiB 的 RTOS 多媒体/保留堆需求。没有扩大 RTOS 物理区域，
+三帧 RGB 副本共 3,686,400 字节，比单帧多 2,457,600 字节，未改变 VB 池配置或扩大 RTOS 物理区域，
 供帧集成阶段没有再次修改 `ION_SIZE`；最终 Linux ION 为 40 MiB，详见上述最终说明。
 该内存方案仍需原厂确认及长稳验证。
 
@@ -125,16 +120,14 @@ Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版
 [boot_ai]
 model = yolov5s_cv181x_bf16.cvimodel
 confidence = 0.25
-class_id = -1
+class_id = 0
 timeout_ms = 12000
 ```
 
 - `model`：绝对路径，或相对于正在运行的 `ipcamera` 可执行文件目录。
 - `confidence`：`objectness × 最大类别概率`，范围 `(0,1]`。
-- `class_id=-1`：默认接受模型任一类别；`0`/`1`：仅接受该最佳类别 ID。
-  类别名尚未提供，不能将 ID 擅自解释为某种鸟，正式业务规则需确认后调整。
-- 存在一个坐标有效、中心落在有效图像区域、满足类别及得分要求的候选框即通过。
-  这里只判断目标存在性，不做数量统计，因此不需要 NMS 再决定存在性。
+- `class_id=0` 为鸟，兼容旧 `-1` 但仍只计算鸟票；配置为 `1` 会拒绝运行。APP 的 `image_filter_level` 已设置时优先使用其 30% / 60% / 80% 门限。
+- 每帧仅取有效区域中鸟类概率高于另一类别的最高得分，达到门限计一票。三帧全部完成且至少两票才通过；一帧的多个检测框不能重复计票。
 - 工作进程总时限 `timeout_ms` 为 1000–20000 ms，涵盖模型加载、预处理和推理。
   大核门控另有约 28 秒总期限；小核从媒体启动后最多等待 45 秒的判定。
 

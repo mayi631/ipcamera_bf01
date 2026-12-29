@@ -4,9 +4,11 @@
 #include <limits.h>
 #include <mntent.h>
 #include <openssl/rand.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -348,5 +350,158 @@ int app_event_media(const char *directory, cJSON *event, const char *purpose, co
     cJSON_AddNumberToObject(job, "sourceSize", (double)info.st_size);
     int error = app_event_write_json(manifest, job);
     cJSON_Delete(job);
+    if (!error) {
+        int wake = open(APP_UPLOAD_WAKE, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (wake >= 0)
+            close(wake);
+    }
+    return error;
+}
+
+int app_event_images(const char *directory, cJSON *event, const char *paths[APP_BURST_IMAGES])
+{
+    cJSON *batch = cJSON_Duplicate(event, 1);
+    cJSON *images = cJSON_AddArrayToObject(batch, "images");
+    int error = images ? 0 : ENOMEM;
+    for (int index = 0; !error && index < APP_BURST_IMAGES; index++) {
+        struct stat info;
+        if (stat(paths[index], &info)) {
+            error = errno;
+            break;
+        }
+        if (!S_ISREG(info.st_mode) || info.st_size <= 0) {
+            error = EINVAL;
+            break;
+        }
+        cJSON *image = cJSON_CreateObject();
+        if (!image || !cJSON_AddItemToArray(images, image)) {
+            cJSON_Delete(image);
+            error = ENOMEM;
+            break;
+        }
+        if (!cJSON_AddStringToObject(image, "path", paths[index]) ||
+            !cJSON_AddNumberToObject(image, "sourceSize", (double)info.st_size))
+            error = ENOMEM;
+    }
+    if (!error)
+        error = app_event_media(directory, batch, "image", paths[0]);
+    cJSON_Delete(batch);
+    return error;
+}
+
+static pthread_mutex_t bird_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int bird_path(const cJSON *event, char path[64])
+{
+    const char *id = app_event_text(event, "eventId");
+    if (strlen(id) != 16 || strspn(id, "0123456789abcdef") != 16)
+        return EINVAL;
+    snprintf(path, 64, "/run/ipcamera-ai/bird-%s.json", id);
+    return 0;
+}
+
+static int bird_expired(const cJSON *event)
+{
+    const cJSON *deadline = cJSON_GetObjectItemCaseSensitive(event, "birdDeadlineMs");
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return !cJSON_IsNumber(deadline) || deadline->valuedouble <=
+        (double)((uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+int app_event_bird_report(const cJSON *job, int confirmed)
+{
+    char path[64];
+    int error = bird_path(job, path);
+    if (error)
+        return error;
+    if (bird_expired(job))
+        return 0;
+    pthread_mutex_lock(&bird_mutex);
+    cJSON *state = NULL;
+    error = app_event_read_json(path, &state);
+    if (error == ENOENT) {
+        state = cJSON_CreateObject();
+        const cJSON *deadline = cJSON_GetObjectItemCaseSensitive(job, "birdDeadlineMs");
+        error = state && cJSON_AddNumberToObject(state, "birdDeadlineMs", deadline->valuedouble) ? 0 : ENOMEM;
+    }
+    if (!error && confirmed && !cJSON_HasObjectItem(state, "reported") &&
+        !cJSON_AddTrueToObject(state, "reported"))
+        error = ENOMEM;
+    if (!error)
+        error = app_event_write_json(path, state);
+    cJSON_Delete(state);
+    pthread_mutex_unlock(&bird_mutex);
+    return error;
+}
+
+static int concrete_species(const char *species)
+{
+    static const char *const generic[] = {"bird", "not_bird", "unknown", "unidentified", "other", "none",
+        "null", "n/a", "鸟", "鸟类", "非鸟", "未知", "未知鸟类", "无法识别"};
+    size_t length = strlen(species);
+    if (!length || length > 128 || species[0] == ' ' || species[length - 1] == ' ')
+        return 0;
+    int has_name = 0;
+    for (size_t index = 0; index < length; index++) {
+        unsigned char byte = species[index];
+        if (byte < 32 || byte == 127)
+            return 0;
+        if ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || byte >= 128)
+            has_name = 1;
+    }
+    for (size_t index = 0; index < sizeof(generic) / sizeof(generic[0]); index++)
+        if (!strcasecmp(species, generic[index]))
+            return 0;
+    return has_name;
+}
+
+int app_event_bird_result(const cJSON *request)
+{
+    char path[64];
+    const char *verdict = app_event_text(request, "verdict");
+    const char *species = app_event_text(request, "species");
+    int identified = !strcmp(verdict, "identified");
+    if (bird_path(request, path) || app_event_boot_cancelled() ||
+        (!identified && strcmp(verdict, "not_bird") && strcmp(verdict, "unknown")) ||
+        (identified && !concrete_species(species)) ||
+        (!identified && cJSON_HasObjectItem(request, "species")))
+        return 1;
+    pthread_mutex_lock(&bird_mutex);
+    cJSON *state = NULL;
+    int error = app_event_read_json(path, &state);
+    int result = error == ENOENT ? 1 : error ? 2 : 0;
+    if (!result && bird_expired(state))
+        result = 1;
+    if (!result && cJSON_HasObjectItem(state, "verdict")) {
+        result = strcmp(app_event_text(state, "verdict"), verdict) || strcmp(app_event_text(state, "species"), species);
+    } else if (!result && (!cJSON_AddStringToObject(state, "verdict", verdict) ||
+        (identified && !cJSON_AddStringToObject(state, "species", species)) || app_event_write_json(path, state))) {
+        result = 2;
+    }
+    cJSON_Delete(state);
+    pthread_mutex_unlock(&bird_mutex);
+    fprintf(stderr, "[bird] event=%s verdict=%s ack=%d\n", app_event_text(request, "eventId"), verdict, result);
+    return result;
+}
+
+int app_event_bird_status(const cJSON *event)
+{
+    char path[64];
+    if (bird_path(event, path))
+        return EINVAL;
+    cJSON *state = NULL;
+    int error = app_event_read_json(path, &state);
+    if (!error || error == ENOENT) {
+        const char *verdict = app_event_text(state, "verdict");
+        if (*verdict && strcmp(verdict, "identified"))
+            error = ENODATA;
+        else if (*verdict && *app_event_text(state, "species") &&
+            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(state, "reported")))
+            error = 0;
+        else
+            error = bird_expired(event) ? ETIMEDOUT : EAGAIN;
+    }
+    cJSON_Delete(state);
     return error;
 }

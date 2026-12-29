@@ -53,10 +53,9 @@ struct ai_job {
     struct bf01_ai_reply frame;
     char model[512];
     float confidence;
-    int32_t class_id;
     uint32_t timeout_ms;
 #if BF01_BOOT_AI_TEST_INPUT
-    char test_image[512];
+    char test_image[BF01_BURST_COUNT][512];
 #endif
 };
 
@@ -66,6 +65,9 @@ struct ai_result {
     int32_t passed;
     int32_t class_id;
     float score;
+    float scores[BF01_BURST_COUNT];
+    unsigned int votes;
+    unsigned int processed;
     uint32_t forward_us;
 };
 
@@ -228,9 +230,8 @@ static int load_job(struct ai_job *job)
     long class_id, timeout_ms;
     if (setting_integer(config, "class_id", "-1", &class_id) ||
         setting_integer(config, "timeout_ms", "12000", &timeout_ms) ||
-        class_id < -1 || class_id > 1 || timeout_ms < 1000 || timeout_ms > 20000)
+        class_id < -1 || class_id > 0 || timeout_ms < 1000 || timeout_ms > 20000)
         return EINVAL;
-    job->class_id = (int32_t)class_id;
     job->timeout_ms = (uint32_t)timeout_ms;
     int length = model[0] == '/' ? snprintf(job->model, sizeof(job->model), "%s", model) :
         snprintf(job->model, sizeof(job->model), "%s/%s", directory, model);
@@ -242,32 +243,56 @@ static int load_job(struct ai_job *job)
     if (!S_ISREG(info.st_mode) || info.st_size <= 0)
         return EINVAL;
 #if BF01_BOOT_AI_TEST_INPUT
-    char image[PATH_MAX];
-    ini_gets("boot_ai", "test_image", "boot_ai_test/input_1.rgbp", image, sizeof(image), config);
-    if (!image[0])
-        return EINVAL;
-    length = image[0] == '/' ? snprintf(job->test_image, sizeof(job->test_image), "%s", image) :
-        snprintf(job->test_image, sizeof(job->test_image), "%s/%s", directory, image);
-    if (length < 0 || (size_t)length >= sizeof(job->test_image))
-        return ENAMETOOLONG;
-    fprintf(stderr, "[boot-ai] TEST INPUT ENABLED: %s; real TPU decision controls storage\n", job->test_image);
+    const char *keys[] = {"test_image", "test_image_2", "test_image_3"};
+    struct stat files[BF01_BURST_COUNT];
+    for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
+        char image[PATH_MAX];
+        ini_gets("boot_ai", keys[index], "", image, sizeof(image), config);
+        if (!image[0])
+            return EINVAL;
+        char *path = job->test_image[index];
+        size_t capacity = sizeof(job->test_image[index]);
+        length = image[0] == '/' ? snprintf(path, capacity, "%s", image) :
+            snprintf(path, capacity, "%s/%s", directory, image);
+        if (length < 0 || (size_t)length >= capacity)
+            return ENAMETOOLONG;
+        if (stat(path, &files[index]))
+            return errno;
+        for (unsigned int prior = 0; prior < index; prior++)
+            if (files[index].st_dev == files[prior].st_dev && files[index].st_ino == files[prior].st_ino)
+                return EINVAL;
+    }
 #endif
     return 0;
+}
+
+static uint64_t frame_pts(const struct bf01_ai_frame *frame)
+{
+    return ((uint64_t)frame->pts_high << 32) | frame->pts_low;
 }
 
 static int validate_frame(const struct bf01_ai_reply *frame)
 {
     uint64_t rtos_end = (uint64_t)frame->rtos_base + frame->rtos_size;
-    uint64_t image_end = (uint64_t)frame->image_paddr + frame->image_size;
     uint64_t ion_end = (uint64_t)frame->ion_base + frame->ion_size;
     if (frame->magic != BF01_AI_MAGIC || frame->version != BF01_AI_VERSION ||
         frame->state != BF01_AI_READY || frame->width != BF01_AI_WIDTH ||
         frame->height != BF01_AI_HEIGHT || frame->image_size != BF01_AI_IMAGE_SIZE ||
         !frame->rtos_base || !frame->rtos_size || rtos_end > (uint64_t)UINT32_MAX + 1 ||
-        frame->image_paddr < frame->rtos_base || image_end > rtos_end ||
         !frame->ion_base || !frame->ion_size || frame->rtos_ion_size >= frame->ion_size ||
         ion_end != frame->rtos_base)
         return EPROTO;
+    for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
+        uint64_t start = frame->frames[index].paddr;
+        if (start < frame->rtos_base || start + frame->image_size > rtos_end ||
+            (index && frame_pts(&frame->frames[index]) <= frame_pts(&frame->frames[index - 1])))
+            return EPROTO;
+        for (unsigned int prior = 0; prior < index; prior++) {
+            uint64_t other = frame->frames[prior].paddr;
+            if (start < other + frame->image_size && other < start + frame->image_size)
+                return EPROTO;
+        }
+    }
     return 0;
 }
 
@@ -343,9 +368,9 @@ static int preflight(const struct bf01_ai_reply *frame)
     return error;
 }
 
-static void select_candidate(const float *output, const struct ai_job *job, struct ai_result *result)
+static float bird_score(const float *output)
 {
-    result->class_id = -1;
+    float best = 0;
     for (unsigned int row = 0; row < 25200; row++) {
         const float *prediction = output + row * 7;
         int valid = 1;
@@ -358,15 +383,11 @@ static void select_candidate(const float *output, const struct ai_job *job, stru
             prediction[4] < 0 || prediction[4] > 1 || prediction[5] < 0 || prediction[5] > 1 ||
             prediction[6] < 0 || prediction[6] > 1)
             continue;
-        int class_id = prediction[6] > prediction[5] ? 1 : 0;
-        float score = prediction[4] * prediction[5 + class_id];
-        if ((job->class_id == -1 || job->class_id == class_id) && score >= job->confidence &&
-            (!result->passed || score > result->score)) {
-            result->passed = 1;
-            result->class_id = class_id;
-            result->score = score;
-        }
+        float score = prediction[4] * prediction[5];
+        if (prediction[5] > prediction[6] && score > best)
+            best = score;
     }
+    return best;
 }
 
 #if BF01_BOOT_AI_TEST_INPUT
@@ -422,9 +443,6 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
         .tensor_shape = dlsym(library, "CVI_NN_TensorShape"),
     };
     CVI_MODEL_HANDLE model = NULL;
-#if !BF01_BOOT_AI_TEST_INPUT
-    unsigned char *image = NULL;
-#endif
     if (!runtime.register_model || !runtime.get_tensors || !runtime.forward || !runtime.cleanup ||
         !runtime.tensor_ptr || !runtime.tensor_size || !runtime.tensor_shape) {
         error = ENOSYS;
@@ -469,31 +487,46 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
         error = ENXIO;
         goto done;
     }
+    for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
+        if (interrupted()) {
+            error = ECANCELED;
+            goto done;
+        }
 #if BF01_BOOT_AI_TEST_INPUT
-    error = read_test_input(job->test_image, input);
-    if (error)
-        goto done;
+        error = read_test_input(job->test_image[index], input);
+        if (error)
+            goto done;
 #else
-    image = CVI_SYS_Mmap(job->frame.image_paddr, job->frame.image_size);
-    if (!image) {
-        error = ENXIO;
-        goto done;
-    }
-    for (unsigned int index = 0; index < BF01_AI_IMAGE_SIZE; index++)
-        input[index] = image[index] / 255.0f;
+        unsigned char *image = CVI_SYS_Mmap(job->frame.frames[index].paddr, job->frame.image_size);
+        if (!image) {
+            error = ENXIO;
+            goto done;
+        }
+        for (unsigned int pixel = 0; pixel < BF01_AI_IMAGE_SIZE; pixel++)
+            input[pixel] = image[pixel] / 255.0f;
+        if (CVI_SYS_Munmap(image, job->frame.image_size) != CVI_SUCCESS) {
+            error = EIO;
+            goto done;
+        }
 #endif
-    uint64_t started = monotonic_us();
-    if (runtime.forward(model, inputs, input_count, outputs, output_count) != 0) {
-        error = EIO;
-        goto done;
+        uint64_t started = monotonic_us();
+        if (runtime.forward(model, inputs, input_count, outputs, output_count) != 0) {
+            error = EIO;
+            goto done;
+        }
+        result->forward_us += (uint32_t)(monotonic_us() - started);
+        float score = bird_score(output);
+        result->scores[index] = score;
+        result->processed++;
+        result->votes += score >= job->confidence;
+        if (score > result->score)
+            result->score = score;
+        fprintf(stderr, "[boot-ai] photo=%u pts=%llu bird=%.4f vote=%u votes=%u\n", index + 1,
+            (unsigned long long)frame_pts(&job->frame.frames[index]), score, score >= job->confidence, result->votes);
     }
-    result->forward_us = (uint32_t)(monotonic_us() - started);
-    select_candidate(output, job, result);
+    result->passed = result->votes >= 2;
+    result->class_id = result->passed ? 0 : -1;
 done:
-#if !BF01_BOOT_AI_TEST_INPUT
-    if (image && CVI_SYS_Munmap(image, job->frame.image_size) != CVI_SUCCESS)
-        error = EIO;
-#endif
     if (model && runtime.cleanup(model) != 0)
         error = EIO;
     dlclose(library);
@@ -543,11 +576,7 @@ int app_ipcam_BootAi_Worker(void)
     if (error)
         return EXIT_FAILURE;
     if (!memchr(job.model, '\0', sizeof(job.model)) || !isfinite(job.confidence) ||
-        job.confidence <= 0 || job.confidence > 1 || job.class_id < -1 || job.class_id > 1
-#if BF01_BOOT_AI_TEST_INPUT
-        || !memchr(job.test_image, '\0', sizeof(job.test_image)) || !job.test_image[0]
-#endif
-        )
+        job.confidence <= 0 || job.confidence > 1)
         result.error = EINVAL;
     else
         result.error = infer_frame(&job, &result);
@@ -634,10 +663,9 @@ static int run_worker(struct ai_job *job, struct ai_result *result, uint64_t dea
                     error = EPROTO;
                 if (!error)
                     error = result->error;
-                if (!error && result->passed && (!isfinite(result->score) ||
-                    result->score < job->confidence || result->score > 1 ||
-                    result->class_id < 0 || result->class_id > 1 ||
-                    (job->class_id != -1 && result->class_id != job->class_id)))
+                if (!error && (result->processed != BF01_BURST_COUNT || result->votes > BF01_BURST_COUNT ||
+                    result->passed != (result->votes >= 2) || !isfinite(result->score) || result->score > 1 ||
+                    (result->passed && (result->score < job->confidence || result->class_id != 0))))
                     error = EPROTO;
             }
         } else {
@@ -666,7 +694,16 @@ static void report(const char *state, int error, const struct ai_result *result,
         cJSON_AddNumberToObject(details, "error", error);
         cJSON_AddNumberToObject(details, "classId", result->class_id);
         cJSON_AddNumberToObject(details, "score", result->score);
-        cJSON_AddNumberToObject(details, "ptsUs", (double)(((uint64_t)job->frame.pts_high << 32) | job->frame.pts_low));
+        cJSON_AddNumberToObject(details, "ptsUs", (double)frame_pts(&job->frame.frames[0]));
+        cJSON_AddNumberToObject(details, "birdVotes", result->votes);
+        cJSON_AddNumberToObject(details, "threshold", job->confidence);
+        cJSON *frames = cJSON_AddArrayToObject(details, "frames");
+        for (unsigned int index = 0; index < result->processed && index < BF01_BURST_COUNT; index++) {
+            cJSON *entry = cJSON_CreateObject();
+            cJSON_AddNumberToObject(entry, "ptsUs", (double)frame_pts(&job->frame.frames[index]));
+            cJSON_AddNumberToObject(entry, "score", result->scores[index]);
+            cJSON_AddItemToArray(frames, entry);
+        }
         app_event_write_json(AI_RUN_DIR "/result.json", details);
         cJSON_Delete(details);
     }
@@ -676,10 +713,8 @@ static void report(const char *state, int error, const struct ai_result *result,
     int written = dprintf(descriptor,
         "[boot_ai]\ninput_source=%s\nstate=%s\nerror=%d\nclass_id=%d\nscore=%.6f\nforward_us=%u\nstorage_allowed=%d\n",
         AI_INPUT_SOURCE, state, error, result->class_id, result->score, result->forward_us, ai_allowed);
-#if BF01_BOOT_AI_TEST_INPUT
     if (written >= 0)
-        written = dprintf(descriptor, "test_image=%s\n", job->test_image);
-#endif
+        written = dprintf(descriptor, "processed=%u\nbird_votes=%u\n", result->processed, result->votes);
     int closed = close(descriptor);
     if (written >= 0 && closed == 0)
         rename(AI_RUN_DIR "/status.part", AI_RUN_DIR "/status.ini");
@@ -746,7 +781,7 @@ int app_ipcam_BootAi_Run(void)
     struct bf01_ai_reply reply;
     int decision_error = ETIMEDOUT;
     for (unsigned int attempt = 0; attempt < 5; attempt++) {
-        decision_error = exchange(command, job.frame.image_paddr, &reply);
+        decision_error = exchange(command, job.frame.frames[0].paddr, &reply);
         if (!decision_error)
             break;
     }
@@ -756,7 +791,7 @@ int app_ipcam_BootAi_Run(void)
         error = EPROTO;
     if (error && command == BF01_AI_ACCEPT) {
         for (unsigned int attempt = 0; attempt < 5; attempt++)
-            if (!exchange(BF01_AI_REJECT, job.frame.image_paddr, &reply))
+            if (!exchange(BF01_AI_REJECT, job.frame.frames[0].paddr, &reply))
                 break;
     }
     if (!error && result.passed)
@@ -830,7 +865,7 @@ int app_ipcam_BootAi_Bypass(void)
     if (!error) {
         report("bypass", 0, &result, &job);
         for (unsigned int attempt = 0; attempt < 5; attempt++) {
-            error = exchange(BF01_AI_ACCEPT, job.frame.image_paddr, &reply);
+            error = exchange(BF01_AI_ACCEPT, job.frame.frames[0].paddr, &reply);
             if (!error)
                 break;
         }
@@ -839,7 +874,7 @@ int app_ipcam_BootAi_Bypass(void)
     }
     if (error) {
         for (unsigned int attempt = 0; attempt < 5; attempt++)
-            if (!exchange(BF01_AI_REJECT, job.frame.image_paddr, &reply))
+            if (!exchange(BF01_AI_REJECT, job.frame.frames[0].paddr, &reply))
                 break;
     } else {
         ai_allowed = 1;

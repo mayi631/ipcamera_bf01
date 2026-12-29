@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include "cJSON.h"
 
+#define APP_BIRD_TIMEOUT_MS 120000U
+#define APP_BURST_IMAGES 3
+#define APP_UPLOAD_WAKE "/run/ipcamera-ai/upload-pending"
+
 struct app_event_policy {
     int ai_enabled;
     int bird_alarm;
@@ -29,6 +33,10 @@ int app_event_boot_cancelled(void);
 int app_event_set_live(int enabled);
 int app_event_begin(cJSON **event);
 int app_event_media(const char *directory, cJSON *event, const char *purpose, const char *path);
+int app_event_images(const char *directory, cJSON *event, const char *paths[APP_BURST_IMAGES]);
+int app_event_bird_report(const cJSON *job, int confirmed);
+int app_event_bird_result(const cJSON *request);
+int app_event_bird_status(const cJSON *event);
 const char *app_event_text(const cJSON *object, const char *name);
 uint64_t app_event_realtime(void);
 

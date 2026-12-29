@@ -26,6 +26,7 @@ static cJSON *upload_notice;
 static unsigned int upload_notice_id;
 static int upload_notice_result;
 static int upload_refresh;
+static int upload_http_ready;
 static int upload_error;
 static char upload_state[64] = "idle";
 static char upload_event[17];
@@ -115,7 +116,7 @@ static void refresh_credentials(const cJSON *failed)
     pthread_mutex_unlock(&upload_mutex);
 }
 
-static int notify(const cJSON *job, const char *phase, int result)
+static int notify_file(const cJSON *job, const char *phase, int result, const char *file_id)
 {
     cJSON *notice = cJSON_CreateObject();
     if (!notice)
@@ -125,8 +126,7 @@ static int notify(const cJSON *job, const char *phase, int result)
     cJSON_AddStringToObject(notice, "purpose", app_event_text(job, "purpose"));
     cJSON_AddStringToObject(notice, "eventId", app_event_text(job, "eventId"));
     cJSON_AddStringToObject(notice, "detectType", app_event_text(job, "detectType"));
-    const cJSON *prepared = cJSON_GetObjectItemCaseSensitive(job, "prepared");
-    cJSON_AddStringToObject(notice, "fileId", app_event_text(prepared, "fileId"));
+    cJSON_AddStringToObject(notice, "fileId", file_id);
     cJSON_AddNumberToObject(notice, "result", result);
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -147,6 +147,12 @@ static int notify(const cJSON *job, const char *phase, int result)
     upload_notice_id = 0;
     pthread_mutex_unlock(&upload_mutex);
     return error;
+}
+
+static int notify(const cJSON *job, const char *phase, int result)
+{
+    const cJSON *prepared = cJSON_GetObjectItemCaseSensitive(job, "prepared");
+    return notify_file(job, phase, result, app_event_text(prepared, "fileId"));
 }
 
 static int resolve_detection(cJSON *job)
@@ -290,27 +296,15 @@ static const char *report_reconciliation_reason(const cJSON *job)
     return NULL;
 }
 
-static int report(cJSON *job)
+static cJSON *report_file(const cJSON *job)
 {
-    const char *reason = report_reconciliation_reason(job);
-    if (reason) {
-        status(job, reason, ENODATA);
-        return ENODATA;
-    }
     const char *sha256 = app_event_text(job, "uploadedSha256");
     int video = !strcmp(app_event_text(job, "purpose"), "cloud_video");
     const cJSON *duration = cJSON_GetObjectItemCaseSensitive(job, "videoDuration");
     const cJSON *prepared = cJSON_GetObjectItemCaseSensitive(job, "prepared");
-    cJSON *request = cJSON_CreateObject(), *files = cJSON_CreateArray(), *file = cJSON_CreateObject(),
-        *params = cJSON_CreateObject(), *reply = NULL;
-    if (!request || !files || !file || !params) {
-        cJSON_Delete(request);
-        cJSON_Delete(files);
-        cJSON_Delete(file);
-        cJSON_Delete(params);
-        return ENOMEM;
-    }
-    cJSON_AddStringToObject(request, "purpose", app_event_text(job, "purpose"));
+    cJSON *file = cJSON_CreateObject();
+    if (!file)
+        return NULL;
     cJSON_AddStringToObject(file, "fileId", app_event_text(prepared, "fileId"));
     cJSON_AddStringToObject(file, "keyId", app_event_text(prepared, "keyId"));
     cJSON_AddStringToObject(file, "fileType", app_event_text(job, "fileType"));
@@ -320,14 +314,39 @@ static int report(cJSON *job)
     cJSON_AddStringToObject(file, "sha256", sha256);
     if (video)
         cJSON_AddNumberToObject(file, "duration", duration->valuedouble);
-    cJSON_AddItemToArray(files, file);
+    return file;
+}
+
+static int report(cJSON *job)
+{
+    cJSON *request = cJSON_CreateObject(), *params = cJSON_CreateObject(), *reply = NULL;
+    cJSON *batch = cJSON_GetObjectItemCaseSensitive(job, "uploadedImages");
+    cJSON *files = batch ? cJSON_Duplicate(batch, 1) : cJSON_CreateArray();
+    cJSON *file = batch ? NULL : report_file(job);
+    if (!request || !params || !files || (!batch && (!file || !cJSON_AddItemToArray(files, file)))) {
+        cJSON_Delete(request);
+        cJSON_Delete(params);
+        cJSON_Delete(files);
+        cJSON_Delete(file);
+        return ENOMEM;
+    }
+    if (batch && cJSON_GetArraySize(batch) != APP_BURST_IMAGES) {
+        cJSON_Delete(request);
+        cJSON_Delete(params);
+        cJSON_Delete(files);
+        return EPROTO;
+    }
+    cJSON_AddStringToObject(request, "purpose", app_event_text(job, "purpose"));
     cJSON_AddItemToObject(request, "files", files);
     cJSON_AddStringToObject(params, "eventId", app_event_text(job, "eventId"));
     const cJSON *time = cJSON_GetObjectItemCaseSensitive(job, "eventTime");
     cJSON_AddNumberToObject(params, "eventTime", cJSON_IsNumber(time) ? time->valuedouble : 0);
     cJSON_AddBoolToObject(params, "alarm", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(job, "alarm")));
     cJSON_AddItemToObject(request, "params", params);
-    int error = post(job, "/api/device-api/files/uploads/report", request, &reply);
+    int gated = batch && cJSON_HasObjectItem(job, "birdDeadlineMs");
+    int error = gated ? app_event_bird_report(job, 0) : 0;
+    if (!error)
+        error = post(job, "/api/device-api/files/uploads/report", request, &reply);
     if (!error && !response_success(reply)) {
         char *request_text = cJSON_PrintUnformatted(request);
         char *reply_text = cJSON_PrintUnformatted(reply);
@@ -338,6 +357,8 @@ static int report(cJSON *job)
         cJSON_free(reply_text);
         error = EREMOTEIO;
     }
+    if (!error && gated)
+        error = app_event_bird_report(job, 1);
     cJSON_Delete(reply);
     cJSON_Delete(request);
     return error;
@@ -367,6 +388,23 @@ static int process_job(const char *manifest, cJSON *job)
 {
     if (cancelled())
         return ECANCELED;
+    const cJSON *images = cJSON_GetObjectItemCaseSensitive(job, "images");
+    cJSON *uploaded = cJSON_GetObjectItemCaseSensitive(job, "uploadedImages");
+    if (images) {
+        if (strcmp(app_event_text(job, "purpose"), "image") || !cJSON_IsArray(images) ||
+            cJSON_GetArraySize(images) != APP_BURST_IMAGES)
+            return EPROTO;
+        if (!uploaded)
+            uploaded = cJSON_AddArrayToObject(job, "uploadedImages");
+        if (!cJSON_IsArray(uploaded) || cJSON_GetArraySize(uploaded) > APP_BURST_IMAGES)
+            return EPROTO;
+    } else if (uploaded) {
+        return EPROTO;
+    }
+    const cJSON *ai = cJSON_GetObjectItemCaseSensitive(job, "ai");
+    if (!strcmp(app_event_text(job, "purpose"), "cloud_video") &&
+        strcmp(app_event_text(ai, "state"), "bypassed") && app_event_bird_status(job))
+        return EPERM;
     if (*app_event_text(job, "reconciliationRequired")) {
         if (!current_boot_job(job))
             return EINPROGRESS;
@@ -414,6 +452,9 @@ static int process_job(const char *manifest, cJSON *job)
         return ENOKEY;
     }
     cJSON_Delete(http);
+next_image:
+    if (cancelled())
+        return ECANCELED;
     const char *path = app_event_text(job, "path");
     if (strncmp(path, "/mnt/sd/DCIM/", 13) || strstr(path, "/../") || strstr(path, ".part"))
         return EINVAL;
@@ -442,6 +483,13 @@ static int process_job(const char *manifest, cJSON *job)
         if (error || cancelled())
             return error ? error : ECANCELED;
         const cJSON *prepared = cJSON_GetObjectItemCaseSensitive(job, "prepared");
+        const cJSON *previous;
+        cJSON_ArrayForEach(previous, uploaded) {
+            if (!strcmp(app_event_text(previous, "fileId"), app_event_text(prepared, "fileId"))) {
+                save_state(manifest, job, "pending");
+                return EPROTO;
+            }
+        }
         const cJSON *expiry = cJSON_GetObjectItemCaseSensitive(prepared, "expireTime");
         if (!cJSON_IsNumber(expiry) || expiry->valuedouble <= (double)app_event_realtime() + 10000) {
             save_state(manifest, job, "pending");
@@ -474,9 +522,38 @@ static int process_job(const char *manifest, cJSON *job)
         const char *reason = report_reconciliation_reason(job);
         if (reason)
             return pause_for_reconciliation(manifest, job, reason, ENODATA);
-        error = notify(job, "upload", 0);
-        if (error || cancelled())
-            return error ? error : ECANCELED;
+        if (!images || cJSON_GetArraySize(uploaded) < APP_BURST_IMAGES) {
+            error = notify(job, "upload", 0);
+            if (error || cancelled())
+                return error ? error : ECANCELED;
+        }
+        if (images && cJSON_GetArraySize(uploaded) < APP_BURST_IMAGES) {
+            cJSON *file = report_file(job);
+            if (!file || !cJSON_AddItemToArray(uploaded, file)) {
+                cJSON_Delete(file);
+                return ENOMEM;
+            }
+            int count = cJSON_GetArraySize(uploaded);
+            if (count < APP_BURST_IMAGES) {
+                const cJSON *next = cJSON_GetArrayItem(images, count);
+                const cJSON *size = cJSON_GetObjectItemCaseSensitive(next, "sourceSize");
+                if (!cJSON_IsNumber(size))
+                    return EPROTO;
+                set_string(job, "path", app_event_text(next, "path"));
+                set_number(job, "sourceSize", size->valuedouble);
+                cJSON_DeleteItemFromObjectCaseSensitive(job, "prepared");
+                cJSON_DeleteItemFromObjectCaseSensitive(job, "uploadedSha256");
+                cJSON_DeleteItemFromObjectCaseSensitive(job, "uploadedBytes");
+                error = save_state(manifest, job, "pending");
+                if (error)
+                    return error;
+                strcpy(state, "pending");
+                goto next_image;
+            }
+            error = app_event_write_json(manifest, job);
+            if (error)
+                return error;
+        }
         status(job, "report", 0);
         error = report(job);
         if (error) {
@@ -489,7 +566,22 @@ static int process_job(const char *manifest, cJSON *job)
         strcpy(state, "reported");
     }
     if (!strcmp(state, "reported")) {
-        error = notify(job, "done", 0);
+        if (images) {
+            cJSON *file;
+            cJSON_ArrayForEach(file, uploaded) {
+                if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(file, "notified")))
+                    continue;
+                error = notify_file(job, "done", 0, app_event_text(file, "fileId"));
+                if (error)
+                    return error;
+                cJSON_AddTrueToObject(file, "notified");
+                error = app_event_write_json(manifest, job);
+                if (error)
+                    return error;
+            }
+        } else {
+            error = notify(job, "done", 0);
+        }
         if (!error) {
             set_number(job, "lastError", 0);
             error = save_state(manifest, job, "done");
@@ -530,8 +622,15 @@ static void *upload_worker(void *context)
             globfree(&matches);
             close(access);
         }
-        for (unsigned int interval = 0; interval < 100 && !stopping(); interval++)
+        for (unsigned int interval = 0; interval < 100 && !stopping(); interval++) {
+            pthread_mutex_lock(&upload_mutex);
+            int ready = upload_http_ready;
+            upload_http_ready = 0;
+            pthread_mutex_unlock(&upload_mutex);
+            if (!unlink(APP_UPLOAD_WAKE) || ready)
+                break;
             usleep(100000);
+        }
     }
     return NULL;
 }
@@ -566,9 +665,12 @@ void app_upload_poll(struct bf_wifi_link *link)
 {
     const cJSON *http = bf_wifi_http(link, app_event_realtime());
     pthread_mutex_lock(&upload_mutex);
+    int was_ready = upload_http != NULL;
     cJSON_Delete(upload_http);
     upload_http = http && (!*rejected_token || strcmp(rejected_token, app_event_text(http, "accessToken"))) ?
         cJSON_Duplicate(http, 1) : NULL;
+    if (!was_ready && upload_http)
+        upload_http_ready = 1;
     if (http && upload_notice && !upload_notice_id) {
         unsigned int identifier = bf_wifi_next_id(link);
         if (!bf_wifi_enqueue(link, upload_notice))

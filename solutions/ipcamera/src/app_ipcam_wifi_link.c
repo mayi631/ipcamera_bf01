@@ -1038,7 +1038,7 @@ int app_ipcam_Wifi_Service(void)
     }
     struct bf_wifi_ops operations = { .receive = wifi_receive, .exchange = wifi_exchange,
         .apply = wifi_apply, .snapshot = wifi_snapshot, .stream = wifi_stream, .completed = wifi_completed,
-        .beep = wifi_beep };
+        .beep = wifi_beep, .bird_result = app_event_bird_result };
     service.link = bf_wifi_create(&operations, &service);
     if (!service.link) {
         fclose(service.wire);

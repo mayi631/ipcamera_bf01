@@ -55,6 +55,7 @@ struct capture_task {
     uint64_t completed_ms;
     uint64_t recorded_ms;
     uint64_t video_bytes;
+    int waiting_for_species;
     char directory[PATH_MAX];
     char photo[PATH_MAX];
     char video[PATH_MAX];
@@ -529,6 +530,19 @@ static int record_audio(struct app_mp4 *output, int64_t clock_offset, int boot_v
 }
 #endif
 
+static int check_species(struct capture_task *task)
+{
+    if (!task->waiting_for_species)
+        return 0;
+    int error = app_event_bird_status(capture_event);
+    if (!error) {
+        task->waiting_for_species = 0;
+        fprintf(stderr, "[capture] event=%s cloud identified species; video allowed\n",
+            app_event_text(capture_event, "eventId"));
+    }
+    return error;
+}
+
 static int record_clip(struct capture_task *task)
 {
     if (!task->seconds)
@@ -558,6 +572,8 @@ static int record_clip(struct capture_task *task)
     int error = 0;
     int started = 0;
     int complete = 0;
+    int created = 0;
+    uint64_t next_check_ms = 0;
     int audio = 0;
     int64_t audioClockOffset = 0;
     uint64_t firstPts = 0;
@@ -590,6 +606,7 @@ static int record_clip(struct capture_task *task)
         error = EIO;
         goto done;
     }
+    created = 1;
 #ifdef AUDIO_SUPPORT
     if (boot_video || app_ipcam_Audio_Param_Get()->bCaptureOnly) {
         error = boot_video ? 0 : app_ipcam_Audio_CaptureBegin();
@@ -616,6 +633,12 @@ static int record_clip(struct capture_task *task)
         }
     }
     while (!capture_cancelled()) {
+        if (task->waiting_for_species && monotonic_ms() >= next_check_ms) {
+            next_check_ms = monotonic_ms() + 100;
+            error = check_species(task);
+            if (error && error != EAGAIN)
+                break;
+        }
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec - lastFrame.tv_sec >= 10 ||
@@ -713,18 +736,17 @@ static int record_clip(struct capture_task *task)
                 error = EIO;
                 break;
             }
-            if (sync_file(partial) != 0 || publish_file(partial, task->video) != 0) {
+            if (sync_file(partial) != 0) {
                 error = EIO;
                 break;
             }
             struct stat info;
-            if (stat(task->video, &info) != 0 || info.st_size <= 0) {
+            if (stat(partial, &info) != 0 || info.st_size <= 0) {
                 error = EIO;
                 break;
             }
             task->recorded_ms = (uint64_t)task->seconds * 1000;
             task->video_bytes = (uint64_t)info.st_size;
-            task->completed_ms = monotonic_ms();
             complete = 1;
             break;
         }
@@ -773,13 +795,36 @@ done:
     if (reader)
         app_ipcam_Mbuf_DestoryReader(reader);
     free(frame.frameBuf);
+    if (!error && complete && task->waiting_for_species) {
+        task_status(task, "waiting_for_species", 0);
+        while ((error = check_species(task)) == EAGAIN) {
+            if (capture_cancelled()) {
+                error = ECANCELED;
+                break;
+            }
+            error = app_ipcam_Storage_Check(task->storage_generation);
+            if (error)
+                break;
+            usleep(100000);
+        }
+    }
+    if (!error && capture_cancelled())
+        error = ECANCELED;
+    if (!error)
+        error = app_ipcam_Storage_Check(task->storage_generation);
+    if (!error && publish_file(partial, task->video))
+        error = EIO;
+    if (error && created && !app_ipcam_Storage_Check(task->storage_generation) &&
+        unlink(partial) && errno != ENOENT)
+        fprintf(stderr, "[capture] video cache cleanup failed: %s errno=%d\n", partial, errno);
+    task->completed_ms = monotonic_ms();
     return error;
 }
 
 #ifdef BF01_BOOT_CAPTURE
 static int save_boot_burst(struct capture_task *task)
 {
-    if (!task->burst.count || task->burst.count > BF01_BURST_COUNT)
+    if (task->burst.count != BF01_BURST_COUNT)
         return EPROTO;
     unsigned char buffer[16384];
     for (unsigned int index = 0; index < task->burst.count; index++) {
@@ -844,6 +889,34 @@ static int save_boot_burst(struct capture_task *task)
         fprintf(stderr, "[boot-capture] SD committed photo=%u path=%s\n", index + 1, task->photos[index]);
     }
     return 0;
+}
+
+static int queue_boot_images(struct capture_task *task)
+{
+    _Static_assert(BF01_BURST_COUNT == APP_BURST_IMAGES, "burst count mismatch");
+    const cJSON *ai = cJSON_GetObjectItemCaseSensitive(capture_event, "ai");
+    const char *state = app_event_text(ai, "state");
+    const char *paths[BF01_BURST_COUNT];
+    for (unsigned int index = 0; index < BF01_BURST_COUNT; index++)
+        paths[index] = task->photos[index];
+    if (strcmp(state, "bypassed")) {
+        const cJSON *frames = cJSON_GetObjectItemCaseSensitive(ai, "frames");
+        const cJSON *votes = cJSON_GetObjectItemCaseSensitive(ai, "birdVotes");
+        if (strcmp(state, "passed") || !cJSON_IsNumber(votes) || votes->valueint < 2 ||
+            cJSON_GetArraySize(frames) != BF01_BURST_COUNT)
+            return EPROTO;
+        for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
+            const struct bf01_burst_image *image = &task->burst.images[index];
+            uint64_t pts = ((uint64_t)image->pts_high << 32) | image->pts_low;
+            const cJSON *inferred = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(frames, index), "ptsUs");
+            if (!cJSON_IsNumber(inferred) || inferred->valuedouble != (double)pts)
+                return EPROTO;
+        }
+        if (!cJSON_AddNumberToObject(capture_event, "birdDeadlineMs", (double)(monotonic_ms() + APP_BIRD_TIMEOUT_MS)))
+            return ENOMEM;
+        task->waiting_for_species = task->seconds > 0;
+    }
+    return app_event_images(task->directory, capture_event, paths);
 }
 #endif
 
@@ -979,6 +1052,9 @@ wait_for_storage:
     error = app_ipcam_BootCapture_Commit(&task.burst);
     if (error)
         fprintf(stderr, "[boot-capture] SD photos saved; RTOS release not acknowledged: %d\n", error);
+    error = queue_boot_images(&task);
+    if (error)
+        goto failed;
 #else
     char partial[PATH_MAX];
     int length = snprintf(partial, sizeof(partial), "%s.part", task.photo);
@@ -1004,12 +1080,25 @@ wait_for_storage:
         goto failed;
     }
     error = record_clip(&task);
+    if (task.waiting_for_species && (error == ENODATA || error == ETIMEDOUT) && !capture_cancelled()) {
+        int decision = check_species(&task);
+        if (decision == ENODATA || decision == ETIMEDOUT) {
+            task.video[0] = 0;
+            task.video_bytes = 0;
+            task_status(&task, decision == ENODATA ? "species_rejected" : "species_timeout", decision);
+            app_ipcam_Storage_Release();
+            return NULL;
+        }
+    }
     if (error)
         goto failed;
     if (capture_event && !capture_cancelled()) {
         if (task.seconds)
             cJSON_AddNumberToObject(capture_event, "videoDuration", (double)task.recorded_ms / 1000.0);
-        int photo_error = app_event_media(task.directory, capture_event, "image", task.photo);
+        int photo_error = 0;
+#ifndef BF01_BOOT_CAPTURE
+        photo_error = app_event_media(task.directory, capture_event, "image", task.photo);
+#endif
         int video_error = task.seconds ? app_event_media(task.directory, capture_event, "cloud_video", task.video) : 0;
         if (photo_error || video_error)
             fprintf(stderr, "[upload] queue failed photo_errno=%d video_errno=%d; media retained\n", photo_error, video_error);
@@ -1051,9 +1140,12 @@ failed:
                 unlink(partial);
         }
         task_status(&task, "discarded_for_live", ECANCELED);
-    } else if (capture_event && *task.photo && !capture_cancelled()) {
+    }
+#ifndef BF01_BOOT_CAPTURE
+    else if (capture_event && *task.photo && !capture_cancelled()) {
         app_event_media(task.directory, capture_event, "image", task.photo);
     }
+#endif
 #ifdef BF01_BOOT_CAPTURE
     if (!photos_saved && !capture_cancelled() &&
         (error == EIO || error == ENODEV || error == EROFS || error == ENOSPC)) {

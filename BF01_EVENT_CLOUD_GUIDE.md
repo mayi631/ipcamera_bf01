@@ -10,10 +10,10 @@
 
 ## 上电事件
 
-- 小核在第一张 JPEG 对应的 PTS 取得 AI RGB 输入，后续照片不再次覆盖识别输入；现有连拍数量和拍摄策略保留。
-- `ai_detect_switch=true`：第一张识别通过才保存该事件照片及录像，并生成上传任务。拒绝/错误不上传，不改成默认成功；相机控制服务仍启动，APP 可随后要求直播。
+- 小核以 500 ms 为目标间隔采集三帧，逐帧保留与 JPEG 同 PTS 的 RGB 输入。小核 AI IPC 已升为 v2，部署时必须同时更新 `yoc.bin` 和含 `/app/ipcamera` 的 rootfs。
+- `ai_detect_switch=true`：三帧各做一次推理，至少两帧判鸟才保存照片并续录。拒绝/错误不上传；相机控制服务仍可响应直播。
 - `ai_detect_switch=false`：走原有 bypass 协议释放 AI 资源，不运行模型，直接保存并排队上传。
-- 同一事件的第一张 JPG 与 MP4 使用同一个 16 位十六进制 `eventId`；后续要上传更多连拍照片时，再扩展每文件任务，当前不上传第二张及之后的照片。
+- 三张 JPG 在续录前作为一个 `image.upload.json` 入队。三张照片与获准上传的 MP4 共用相同的 `eventId`。录像只写 `.mp4.part`，AI 开启时必须收到同事件具体鸟种且三图 HTTP 上报成功，才发布 MP4 并创建 `cloud_video.upload.json`。否定结果或入队后 120 秒仍未满足条件则停止并清理缓存。决策记录位于 `/run/ipcamera-ai/bird-<eventId>.json`；回传扩展见 `WIFI模块通讯/主控与WIFI属性联动协议.md` 第 6.1 节，需云端、Wi-Fi 和 APP 配合联调。
 - 默认录像 10 秒。支持 APP `pir_record_dur=0/10/20/30`；0 仅上传照片，不生成 MP4。`-1` 的 AI 动态时长缺少业务定义，返回非成功，不假装已经实现。
 - 事件时间由首张照片 PTS 与当前媒体 PTS 的差值映射至 Linux 时间。时钟未同步时，仅能在同一次 Linux 启动内恢复时间；跨启动且没有可信时间的任务暂停待核对，不伪造时间。
 - SD 未就绪沿用现有等待与缓存机制，不改成重新拍照。只为本次完整非空媒体生成 `.upload.json`，不扫描历史照片补造事件。
@@ -63,7 +63,7 @@ class_1 =
 3. 经主线程发送 `file/prepare` 并等待 Wi-Fi ACK0。
 4. 按返回地址、请求头执行 PUT，不携带设备 Bearer token。`enc=true` 时流式加密，内存不装入整段录像，不另落加密文件。
 5. PUT 完整 2xx 后保存上传字节数，发送 `file/upload` 并等待 ACK0。
-6. POST `files/uploads/report`，业务 `code=200` 后发送 `file/done,result=0`，Wi-Fi 确认后任务才是 `done`。
+6. 图片按拍摄顺序逐个执行步骤 2–5，保存已完成的 `uploadedImages`，再一次 POST `files/uploads/report` 携带三项 `files`；视频单独上报。业务 `code=200` 后按文件发送 `file/done,result=0`，Wi-Fi 全部确认后任务才是 `done`。
 
 文件加密按 `sparrow` 的 `file_upload.c`、`FileUtil.java` 和《文件加密上传与下载解密方案》实现为 `KLF1(4B) + version(1B=1) + alg(1B=1) + ivLength(1B=12) + IV(12B) + ciphertext + tag(16B)`，固定前缀为 `4B 4C 46 31 01 01 0C`。使用 prepare 返回的 Base64 `fileEncryptKey` 解码后的 32 字节密钥，AES-256-GCM，无 AAD；文件本体不做 Base64，上传长度和 report 的 `fileSize` 为明文长度加 35。prepare/report 的 JSON 加密仍为 `Base64(IV + ciphertext + tag)`，不加 `KLF1`。旧实现文件缺少 7 字节头，与该解密器不兼容。**必须用真实上传后的解密与播放确认，不能以本机互解或 PUT/report 成功作为云端解密通过**。
 

@@ -237,6 +237,21 @@ Wi-Fi 回答：
 
 ---
 
+### 6.1 三帧鸟种识别回传（主控已实现，Wi-Fi 和云端待确认）
+
+AI 开启时，主控按约 500 ms 间隔采集三帧。至少两帧判鸟后，三张图片共用同一个 `eventId`，逐张 prepare、PUT 并分别通知 `file/prepare`、`file/upload`。主控按拍摄顺序把三个文件合到一次 HTTP `purpose=image` 的 `files[]` 上报，成功后按 `fileId` 分别发送 `file/done`。请云端按 `params.eventId` 合并识别，同步 APP，并由 Wi-Fi 用现有 SDIO 请求通道转发**一个最终结论**，不是每张图各发一次。下列报文三选一：
+
+```json
+{"cmd":"bird_result","id":201,"eventId":"0123456789abcdef","verdict":"identified","species":"树麻雀"}
+{"cmd":"bird_result","id":202,"eventId":"0123456789abcdef","verdict":"not_bird"}
+{"cmd":"bird_result","id":203,"eventId":"0123456789abcdef","verdict":"unknown"}
+```
+
+- `id` 是 Wi-Fi 本次请求序号，遵守第 1 节；`eventId` 必须原样使用当前图片事件的 16 位小写十六进制值。`identified` 必须带具体物种名称 `species`（UTF-8，不超过 128 字节），禁止泛称和占位值；非鸟 `not_bird` 和无法确定具体物种 `unknown` 不带 `species`。
+- 确认示例：`{"cmd":"ack","id":201,"result":0}` 只表示决定已记录，不表示视频已上传。相同结论重复提交可确认；无效字段、未进入三图上报阶段、事件不符、结论冲突、直播取消或过期返回 1，临时读写失败返回 2。
+- 从三图入队开始计时，当前主控上限 120 秒。可在三图 HTTP report 请求期间接收结果；必须同时具备图片 report 业务成功和有效 `identified` 才放行录像。否定结论或等待超时清理录像缓存，不删除已保存的三张照片。`pir_record_dur=0` 不产生视频。AI 关闭沿用直传，不需要回传。
+- 联调应在冷启动下核对三帧 PTS、三份 `fileId`、一次三图 report、回传和 ACK、同事件 MP4 是否实际上传。HTTP 成功、普通 `file` ACK 及仅收到 `bird_result` 均不代表业务闭环已验收。
+
 ## 7. 直播
 
 云端从 `service/invoke` 下发 `IpcStreamStart` 或 `IpcStreamStop`。Wi-Fi 解密后转给主控，主控推流。
