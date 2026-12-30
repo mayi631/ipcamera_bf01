@@ -23,7 +23,7 @@
 #include "app_ipcam_boot_video.h"
 #include "cvi_audio.h"
 
-#define PLAYBACK_RATE AUDIO_SAMPLE_RATE_48000
+#define PLAYBACK_RATE AUDIO_SAMPLE_RATE_32000
 #define PLAYBACK_SAMPLES (PLAYBACK_RATE / 50)
 #define PLAYBACK_AO_CHN 1
 #define PLAYBACK_AMP_PRIME_FRAMES 13
@@ -441,7 +441,7 @@ static int prepare_output(int *initialized, unsigned int beep_id)
         return AVERROR_EXIT;
 #ifdef BF01_BOOT_CAPTURE
     if (!*initialized) {
-        if (CVI_AUDIO_INIT() != CVI_SUCCESS)
+        if (app_ipcam_Audio_SdkAcquire() != CVI_SUCCESS)
             return AVERROR(EIO);
         *initialized = 1;
     }
@@ -496,7 +496,7 @@ static void *playback_worker(void *unused)
     close_output(&ao_enabled, &channel_enabled);
 #ifdef BF01_BOOT_CAPTURE
     if (initialized)
-        CVI_AUDIO_DEINIT();
+        app_ipcam_Audio_SdkRelease();
 #endif
     return NULL;
 }

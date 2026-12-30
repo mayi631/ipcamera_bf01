@@ -61,7 +61,7 @@ export LD_LIBRARY_PATH=/app/lib:$LD_LIBRARY_PATH
 
 开关、音量（整数 0–100）写入统一 JSON，设置成功后立即生效，重启保留。`off` 或音量设为 0 会取消等待和播放；`stop` 只停止本次。APP 的 `spk_vol` 仍控制 DAC，未配置时按 80 恢复。关闭提示音、提示音音量为 0 或总音量为 0 时拒绝新播放请求。
 
-提示音解码后以 48 kHz、16 位单声道输出，每帧 20 ms。`beep_volume` 线性调节 PCM 幅度，100% 时不额外放大或压峰；起播和调整音量时平滑过渡。
+提示音解码后以 32 kHz、16 位单声道输出，每帧 20 ms，与 16 kHz 麦克风共用 16.384 MHz 时钟，避免播放时改变采音时钟。`beep_volume` 线性调节 PCM 幅度，100% 时不额外放大或压峰；起播和调整音量时平滑过渡。
 
 主进程内可调用 `app_ipcam_Beep_Play(id)`。返回 0 仅表示异步受理；已有任务时返回 `EBUSY`。早期录像期间等待小核停止录音，最多约 40 秒，不抢占麦克风。`status` 返回 `waiting_for_rtos`、`busy`、`beep_id`、`playback_error` 等；播放或取消完成后释放音频输出并关闭功放。
 

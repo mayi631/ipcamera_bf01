@@ -128,6 +128,8 @@ int app_ipcam_Audio_SpeakerDisable(void);
 int app_ipcam_Audio_SpeakerSet(int enabled);
 int app_ipcam_Audio_Init(void);
 int app_ipcam_Audio_UnInit(void);
+int app_ipcam_Audio_SdkAcquire(void);
+int app_ipcam_Audio_SdkRelease(void);
 int app_ipcam_Audio_CaptureInit(void);
 int app_ipcam_Audio_CaptureUnInit(void);
 int app_ipcam_Audio_CaptureBegin(void);

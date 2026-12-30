@@ -10,6 +10,29 @@
 
 #define PCM_QUEUE_FRAMES 64
 
+static pthread_mutex_t sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int sdk_users;
+
+int app_ipcam_Audio_SdkAcquire(void)
+{
+    pthread_mutex_lock(&sdk_mutex);
+    int result = sdk_users ? CVI_SUCCESS : CVI_AUDIO_INIT();
+    if (result == CVI_SUCCESS)
+        sdk_users++;
+    pthread_mutex_unlock(&sdk_mutex);
+    return result;
+}
+
+int app_ipcam_Audio_SdkRelease(void)
+{
+    pthread_mutex_lock(&sdk_mutex);
+    int result = -EINVAL;
+    if (sdk_users)
+        result = --sdk_users ? CVI_SUCCESS : CVI_AUDIO_DEINIT();
+    pthread_mutex_unlock(&sdk_mutex);
+    return result;
+}
+
 static struct {
     pthread_mutex_t mutex;
     pthread_t thread;
@@ -113,7 +136,7 @@ int app_ipcam_Audio_CaptureInit(void)
     attr.u32ChnCnt = config->u32ChnCnt;
     attr.u32ClkSel = config->u32ClkSel;
     attr.enI2sType = config->enI2sType;
-    int result = CVI_AUDIO_INIT();
+    int result = app_ipcam_Audio_SdkAcquire();
     if (result != CVI_SUCCESS)
         return result;
     result = CVI_AI_SetPubAttr(config->u32AiDevId, &attr);
@@ -144,14 +167,14 @@ int app_ipcam_Audio_CaptureInit(void)
         goto channel;
     }
     parameters->bInit = true;
-    fprintf(stderr, "[audio] MIC ready: PCM 16000 Hz mono 16-bit; capture only, AO/playback disabled\n");
+    fprintf(stderr, "[audio] MIC ready: PCM 16000 Hz mono 16-bit\n");
     return 0;
 channel:
     CVI_AI_DisableChn(config->u32AiDevId, config->u32AiChn);
 disable:
     CVI_AI_Disable(config->u32AiDevId);
 deinit:
-    CVI_AUDIO_DEINIT();
+    app_ipcam_Audio_SdkRelease();
     return result;
 }
 
@@ -168,7 +191,7 @@ int app_ipcam_Audio_CaptureUnInit(void)
     APP_AUDIO_CFG_S *config = &parameters->astAudioCfg;
     int result = CVI_AI_DisableChn(config->u32AiDevId, config->u32AiChn);
     int disabled = CVI_AI_Disable(config->u32AiDevId);
-    int deinit = CVI_AUDIO_DEINIT();
+    int deinit = app_ipcam_Audio_SdkRelease();
     parameters->bInit = false;
     return result ? result : (disabled ? disabled : deinit);
 }
