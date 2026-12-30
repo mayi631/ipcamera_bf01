@@ -67,7 +67,7 @@ case "${1:-status}" in
             echo "Production Wi-Fi service already running: $SERVICE_PID"
             exit 0
         fi
-        if [ ! -d /sys/module/atbm6461_wifi_sdio ]; then
+        if [ ! -d /sys/module/atbm6461_wifi_sdio ] || [ -r /mnt/data/ipcamera-wifi/startup-not-before ]; then
             STARTUP_AFTER=0
             if [ -r /mnt/data/ipcamera-wifi/startup-not-before ]; then
                 read -r STARTUP_AFTER < /mnt/data/ipcamera-wifi/startup-not-before

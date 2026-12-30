@@ -5,7 +5,7 @@ umask 077
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 RUN=/run/atbm_wifi
 ACTION=${1:-network}
-case "$ACTION" in up|network|network-start|status) ;; *) exit 2 ;; esac
+case "$ACTION" in preload|up|network|network-start|status) ;; *) exit 2 ;; esac
 [ "$(id -u)" = 0 ] || exit 1
 mkdir -p "$RUN"
 chmod 700 "$RUN"
@@ -46,6 +46,11 @@ if [ "$ACTION" != status ]; then
         log_stage 'Registering SDIO driver before enumeration wait'
         insmod "$BASE/atbm6461_wifi_sdio.ko"
     fi
+fi
+
+if [ "$ACTION" = preload ]; then
+    log_stage 'SDIO driver registered; WSM readiness will be checked at network start'
+    exit 0
 fi
 
 find_sdio()
@@ -106,7 +111,7 @@ if [ -r "$CARD/bf01_startup_state" ]; then
                 log_stage "Real WSM handshake ready: $DRIVER_DETAILS"
                 break
                 ;;
-            retry|handshaking)
+            retry|handshaking|recovering)
                 [ "$ACTION" != status ] || exit 1
                 clock_cs
                 [ "$NOW_CS" -lt "$DEADLINE_CS" ] || { log_stage 'Driver still retrying handshake; leaving worker active for next startup check'; exit 1; }

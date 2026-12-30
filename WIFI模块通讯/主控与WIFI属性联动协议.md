@@ -107,7 +107,7 @@ Wi-Fi 保存云端下发的值，只把主控要执行的键放进 `set`。链�
 | `squirrel_detect_switch` | 布尔 | `true` `false` | `true` | 松鼠通知。前提是 AI 总开关打开 |
 | `other_detect_switch` | 布尔 | `true` `false` | `false` | 其他目标通知。前提是 AI 总开关打开 |
 | `image_filter_level` | 字符串 | `low` `medium` `high` | `medium` | 图像筛选。前提是 AI 总开关打开 |
-| `image_anti_flicker` | 字符串 | `off` `50Hz` `60Hz` | `60Hz` | 抗闪烁 |
+| `image_anti_flicker` | 字符串 | `off` `50Hz` `60Hz` | `60Hz` | 电源频率（ISP 抗闪烁），`off` 关闭防频闪，不改变帧率 |
 | `brand_wm_switch` | 布尔 | `true` `false` | `true` | 品牌水印 |
 | `datetime_wm_switch` | 布尔 | `true` `false` | `true` | 日期时间水印 |
 | `datetime_wm_format` | 字符串 | 见下 | `MM/dd/yyyy HH:mm:ss` | 水印时间格式 |
@@ -115,6 +115,14 @@ Wi-Fi 保存云端下发的值，只把主控要执行的键放进 `set`。链�
 | `spk_vol` | 整数 | 0 到 100，步长 5 | 80 | 喇叭音量 |
 | `status_led_switch` | 布尔 | `true` `false` | `true` | 状态指示灯。原理图未单列此灯时收下即可 |
 | `memory_format` | 布尔 | `true` | 无，不保存 | 为 `true` 时开始格式化存储卡 |
+
+电源频率沿用 `image_anti_flicker`，全量和增量 `set` 使用相同的字符串，不发数字、菜单序号或另一个频率键。例如全量同步后切换至 50 Hz：
+
+```json
+{"cmd":"set","id":51,"dps":{"image_anti_flicker":"50Hz"}}
+```
+
+成功回复 `{"cmd":"ack","id":51,"result":0}`。值不合法返回 `1`；相机在线但 ISP 设置、读回核对或参数保存失败返回 `2`。相机尚未启动时可先保存，待相机启动恢复；此时 ACK 不代表画面已改变。已采集的帧不受后续设置影响。
 
 `datetime_wm_format` 只允许 `yyyy-MM-dd HH:mm:ss`、`MM/dd/yyyy HH:mm:ss`、`dd-MM-yyyy HH:mm:ss`。
 

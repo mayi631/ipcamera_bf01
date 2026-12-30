@@ -44,11 +44,20 @@ shutdown_camera()
     exit 0
 }
 trap shutdown_camera TERM INT
+data_ready()
+{
+    awk '$2 == "/mnt/data" && $4 ~ /(^|,)rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts
+}
+
 if [ -x "$BASE/bf01-wifi" ]; then
     (
         exec 6>&-
         if [ "${BF01_ROOTFS_BOOT:-0}" = 1 ]; then
-            while ! awk '$2 == "/mnt/data" && $4 ~ /(^|,)rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts; do
+            if [ "$MODE" != ap ] && ! data_ready; then
+                "$BASE/wifi/bf01-sdio-up.sh" preload >>/run/bf01-preview/wifi-start.log 2>&1 </dev/null ||
+                    echo 'SDIO preload failed; retrying through normal startup after DATA mount' >&2
+            fi
+            while ! data_ready; do
                 [ ! -f /run/bf01-preview/supervisor.stop ] && [ ! -e /run/bf01-poweroff/requested ] || exit 0
                 sleep 0.05
             done

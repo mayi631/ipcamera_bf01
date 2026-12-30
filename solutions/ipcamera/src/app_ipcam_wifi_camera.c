@@ -32,11 +32,20 @@ static int camera_root(int descriptor)
     return !getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &credentials, &size) && credentials.uid == 0;
 }
 
+static int flicker_matches(const ISP_ANTIFLICKER_S *state, CVI_BOOL enabled, CVI_U8 hz)
+{
+    return state->bEnable == enabled && (!enabled ||
+        (state->enMode == ISP_ANTIFLICKER_AUTO_MODE &&
+         state->enFrequency == (hz == 50 ? AE_FREQUENCE_50HZ : AE_FREQUENCE_60HZ)));
+}
+
 static int camera_exposure(const char *setting, cJSON *reply)
 {
     APP_PARAM_VI_CTX_S *parameters = app_ipcam_Vi_Param_Get();
+    if (!parameters || !parameters->u32WorkSnsCnt)
+        return ENODEV;
     int pipe = parameters->astPipeInfo[0].aPipe[0];
-    ISP_EXPOSURE_ATTR_S exposure;
+    ISP_EXPOSURE_ATTR_S exposure = {0};
     int error = CVI_ISP_GetExposureAttr(pipe, &exposure);
     if (error)
         return error;
@@ -44,22 +53,24 @@ static int camera_exposure(const char *setting, cJSON *reply)
         if (strcmp(setting, "off") && strcmp(setting, "50Hz") && strcmp(setting, "60Hz"))
             return EINVAL;
         CVI_BOOL enabled = strcmp(setting, "off") ? CVI_TRUE : CVI_FALSE;
-        ISP_AE_ANTIFLICKER_FREQUENCE_E frequency = !strcmp(setting, "50Hz") ?
-            AE_FREQUENCE_50HZ : AE_FREQUENCE_60HZ;
-        if (exposure.stAuto.stAntiflicker.bEnable != enabled ||
-            (enabled && exposure.stAuto.stAntiflicker.enFrequency != frequency)) {
-            exposure.stAuto.stAntiflicker.bEnable = enabled;
-            if (enabled)
-                exposure.stAuto.stAntiflicker.enFrequency = frequency;
-            error = CVI_ISP_SetExposureAttr(pipe, &exposure);
+        CVI_U8 hz = !strcmp(setting, "60Hz") ? 60 : 50;
+        const ISP_AE_ATTR_S *automatic = &exposure.stAuto;
+        if (enabled && (exposure.bByPass || exposure.enOpType != OP_TYPE_AUTO ||
+            (automatic->enGainType == AE_TYPE_ISO &&
+             automatic->stISONumRange.u32Min == automatic->stISONumRange.u32Max))) {
+            fprintf(stderr, "[wifi-camera] pipe=%d image_anti_flicker=%s requires automatic exposure and adjustable ISO\n",
+                pipe, setting);
+            return EBUSY;
+        }
+        if (!flicker_matches(&automatic->stAntiflicker, enabled, hz)) {
+            error = CVI_ISP_SetAntiFlicker(pipe, enabled, hz);
             if (error)
                 return error;
             error = CVI_ISP_GetExposureAttr(pipe, &exposure);
             if (error)
                 return error;
         }
-        if (exposure.stAuto.stAntiflicker.bEnable != enabled ||
-            (enabled && exposure.stAuto.stAntiflicker.enFrequency != frequency))
+        if (!flicker_matches(&automatic->stAntiflicker, enabled, hz))
             return EIO;
     }
     const char *observed = !exposure.stAuto.stAntiflicker.bEnable ? "off" :
@@ -67,6 +78,9 @@ static int camera_exposure(const char *setting, cJSON *reply)
         exposure.stAuto.stAntiflicker.enFrequency == AE_FREQUENCE_60HZ ? "60Hz" : NULL;
     if (!observed)
         return EPROTO;
+    if (setting)
+        fprintf(stderr, "[wifi-camera] pipe=%d image_anti_flicker requested=%s observed=%s mode=%d\n",
+            pipe, setting, observed, exposure.stAuto.stAntiflicker.enMode);
     return cJSON_AddStringToObject(reply, "image_anti_flicker", observed) ? 0 : ENOMEM;
 }
 
@@ -143,12 +157,13 @@ int app_ipcam_WifiCamera_Start(void)
     cJSON *settings = NULL;
     int settings_error = app_settings_load(&settings);
     const cJSON *flicker = cJSON_GetObjectItemCaseSensitive(settings, "image_anti_flicker");
-    if (!settings_error && flicker) {
+    if (!settings_error) {
+        const char *frequency = flicker ? flicker->valuestring : "60Hz";
         cJSON *observed = cJSON_CreateObject();
-        settings_error = observed ? camera_exposure(flicker->valuestring, observed) : ENOMEM;
+        settings_error = observed ? camera_exposure(frequency, observed) : ENOMEM;
         cJSON_Delete(observed);
-        fprintf(stderr, "[wifi-camera] restore image_anti_flicker=%s errno=%d\n",
-            flicker->valuestring, settings_error);
+        fprintf(stderr, "[wifi-camera] %s image_anti_flicker=%s errno=%d\n",
+            flicker ? "restore" : "default", frequency, settings_error);
     } else if (settings_error)
         fprintf(stderr, "[wifi-camera] load saved settings errno=%d\n", settings_error);
     cJSON_Delete(settings);
@@ -197,6 +212,8 @@ void app_ipcam_WifiCamera_Poll(void)
             error = camera_exposure(setting->valuestring, reply);
         else if (!strcmp(operation->valuestring, "stream"))
             error = app_ipcam_Stream_Apply(request, reply);
+        else if (!strcmp(operation->valuestring, "resolution"))
+            error = app_ipcam_Stream_Resolution(cJSON_GetObjectItemCaseSensitive(request, "video_resolution"));
         else if (!strcmp(operation->valuestring, "stream-status")) {
             app_ipcam_Stream_Status(reply);
             error = 0;

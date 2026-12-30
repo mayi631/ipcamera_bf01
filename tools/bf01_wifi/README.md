@@ -34,6 +34,28 @@ APP可变参数的唯一生效文件已统一为 `/mnt/data/ipcamera-config/app-
 - `host_applied_fields` 的策略类字段表示已经持久化，不表示当前 AI 任务或早期首拍已变更；`event_policy_effect` 给出生效边界。编译/模拟验证与 ADB、COM9 实机验收分别记录，不互相替代。
 - 统一参数版验证：应用 ARM 编译、链接、管理器和音频适配器严格告警检查、脚本语法及差异格式检查通过；临时隔离回归覆盖全量/增量合并、同值不重写、独立进程重读、旧文件迁移、忽略过时旧值、并发写入与PCM锁、损坏配置拒绝回退、磁盘/同步/重命名错误，音频回归同时通过UBSan。17:42已通过ADB备份并原子替换板端应用和脚本，未停止进程、未重启、未提前生成统一文件；下次正常启动才迁移。旧版ADB/COM9结果不作为统一版业务验收；本轮未改小核、未验证统一版APP下发及实际媒体效果。
 
+## rootfs 启动时提前准备 SDIO
+
+`/app/auto.sh` 的 Wi-Fi 后台任务在 DATA 尚不可写且当前启动模式不是 AP 时，先执行
+`/app/wifi/bf01-sdio-up.sh preload`。仅用原控制锁注册 cfg80211 和 ATBM 模块，由驱动后台枚举、握手并接收消息。
+预加载返回不代表握手成功，不启动 watcher、协议消费者或校时，不发 ACK。预加载失败仍走挂载后的正常启动。
+
+DATA 可写后重新读取模式；若此时才读到 AP，已注册的驱动保留给 AP，不启动生产协议服务。
+DATA 上的 `ipcamera-wifi/startup-not-before` 只能推迟正式网络和协议启动，不能推迟挂载前的驱动注册。
+`network-start` 仍检查真实 WSM 就绪、控制设备和 wlan0。提前到达的 `0x083B` 使用驱动原有 16 条队列；
+若等待时间超过模组 3 秒确认窗口，需核对同 ID 重发与 ACK，不将驱动就绪等同于业务完成。
+
+以 `dmesg` 的 `BF01 handshake ready` 判断实际握手时刻，与 `UBIFS: mounted` 对照；
+`/run/bf01-preview/wifi-start.log` 记录预加载，`/run/ipcamera-wifi/network.log` 记录挂载后的检查时刻。
+
+## Wi-Fi 模组独立复位后的 SDIO 恢复（BSP 0060）
+
+已就绪后，连续至少 8 次 CMD53 超时且首末超时相隔至少 1 秒才触发恢复。其他返回值清除计数；不根据网络、业务 ACK 或 `linux Output 5|5 slow` 打印触发。关机 `stop` 优先，不重启主控或热重载模块。
+
+驱动进入 `recovering`，停止旧传输，等待在途调用结束，清理旧网络接口和消息队列，恢复总线并重新等待 WSM。旧句柄返回 `ENODEV`；watcher 和生产服务分别重新打开设备，重新同步 IP、全量 `set` 和 `report`。`bf01_startup_state` 中 `recoveries` 表示已清理的故障会话数，不代表业务通过。
+
+验证：保持主控供电，仅复位模组。对照 `dmesg` 的 `BF01 runtime SDIO fault`、`BF01 runtime SDIO recovery` 和新的 `BF01 handshake ready`，再检查串口及 `/run/ipcamera-wifi/wire.jsonl` 中新会话全量 `set`、对应 ACK、`report` 及应答。仅握手成功不能代替协议验收。
+
 ## 先前生产行为记录
 
 - BF01 的 `make ... install` 同时把正式应用、`bf01-wifi`、`wifi/bf01-sdio-up.sh` 和 `auto.sh` 同步到 SDK `OUTPUT_DIR/data/`，避免应用目录已更新而 `pack_data` 仍打包旧程序。不会覆盖 SDK data 中既有 `param_config.ini`、`capture.ini`、`boot_ai.ini`；已有镜像仍须重新执行 SDK 数据分区打包，安装不等于烧录验收。
@@ -46,7 +68,7 @@ APP可变参数的唯一生效文件已统一为 `/mnt/data/ipcamera-config/app-
 - APP 设置统一增量合并保存到真实已挂载配置分区的 `/mnt/cfg/ipcamera/app-settings.json`；没有 CFG 分区时使用 `/mnt/data/ipcamera-config/app-settings.json`，不写 `/run` 冒充持久化。全量、单项均只覆盖本包字段，缺失键保留，未收到的键不写默认值。原 INI 保留为未设置字段的默认配置，不以 INI 文件未变化判断 APP 设置丢失。
 - 保存使用互斥锁、临时文件、文件 `fsync`、原子替换、目录 `fsync` 和 JSON 读回校验；重复同值不重写。保存失败回 ACK2，不能把只更新内存算成功。`status.host_settings_path`、`host_settings_errno`、`host_saved_fields` 直接读取本地文件；`wifi_saved_dps` 仅为模组状态，`host_applied_fields` 仅为本次服务实际处理状态，不代表所有设置已在硬件生效。
 - AI 开关、识别阈值（低30%/中60%/高80%）、通知分类和录像时长由现有消费点读取该 JSON，下次启动不依赖模组再次下发；仅设置阈值不会覆盖原 INI 的 AI 开关或时长。`pir_record_dur=-1` 仅保存为预留自动时长，实际暂按10秒回退。时间戳开关及格式保存，但首拍时间戳生效时序另行处理；本轮不改变直播及其水印。
-- `image_anti_flicker` 通过原相机控制桥接到 ISP Get/Set/Get；相机暂不在线时保存后延后执行，下次正常相机初始化时从本地恢复并读回确认，日志明确记录恢复错误，不能以保存成功代替 ISP 生效。`status_led_switch` 按协议对未单列灯的板型接收，不代表实际点灯。
+- 电源频率 `image_anti_flicker` 通过相机控制接口调用 `CVI_ISP_SetAntiFlicker`，开启时核对开关、50/60 Hz 和自动防闪模式。手动曝光、AE 旁路或固定 ISO 时不强制切换曝光策略。相机未启动时先保存，启动后恢复，无保存值时按 `60Hz` 初始化。分别用 `/app/bf01-wifi settings` 和 `/app/bf01-wifi camera-status` 对比持久化值与 ISP 读回值（`isp_errno=0`），再在对应频率光源下验收画面。`status_led_switch` 按协议对未单列灯的板型接收，不代表实际点灯。
 - `spk_vol` 使用已有 `/dev/cvitekadac` 双声道 Set/Get 并读回确认，再持久化音量；不初始化 AO/AI、不操作 ADC 和功放 GPIO。真实全量 `set` 的 `80` 已将增益从 `32/32` 改为 `26/26`；重复同值不写硬件或设置文件。播放 AO 初始化后恢复已应用音量，未设置时使用协议默认值 80；寄存器读回不等于已经验证实际播放。
 - `mic_switch` 使用 `/dev/cvitekaadc` 只改左右静音位，Get/Set/Get 验证增益未变后持久化；错误不确认成功，尚未安装新策略时尝试恢复原静音位。实际收到 `false` 后读回左/右原生静音值1/2、增益保持9/0。BF01录像的RTOS和Linux两路PCM在原AAC写入点共同执行录音策略：关闭时用等长零样本保持PTS，未收到配置时保持原音频，不改变抓拍触发或录像时长。`app_ipcam_Microphone_GuardFrame()` 返回持有共享锁的文件描述符，调用方须在本次 `app_mp4_write_pcm()` 结束后关闭；设置使用互斥锁，避免确认后还有新读出的未静音PCM写入。损坏策略明确失败，不放开声音。实际MP4静音和恢复录音仍需正常相机流程验收，不能拿ADC位读回代替。
 - 按本次 APP 设置预留约定，尚无执行后端的 PIR 灵敏度/间隔、品牌水印等设置也落盘，保存成功后才可回 ACK0，并记入 `host_deferred_fields`；这不代表其业务功能已实现。`set_not_applied.field_errno` 为主控本地逐字段错误码：`38` 是执行后端未实现，`image_anti_flicker:2` 是本地相机套接字不存在，不是协议 ACK2 的另一个名字。格式化等瞬时动作不保存、不重放，不享受占位 ACK0；真实硬件错误仍回 ACK2。音量和麦克风保留真实硬件及恢复/录音策略，但持久化与读取全部改为统一JSON，不再维护音频独立参数文件。
