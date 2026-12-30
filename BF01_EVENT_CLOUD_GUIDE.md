@@ -13,7 +13,8 @@
 - 小核以 500 ms 为目标间隔采集三帧，逐帧保留与 JPEG 同 PTS 的 RGB 输入。小核 AI IPC 已升为 v2，部署时必须同时更新 `yoc.bin` 和含 `/app/ipcamera` 的 rootfs。
 - `ai_detect_switch=true`：三帧各做一次推理，至少两帧判鸟才保存照片并续录。拒绝/错误不上传；相机控制服务仍可响应直播。
 - `ai_detect_switch=false`：走原有 bypass 协议释放 AI 资源，不运行模型，直接保存并排队上传。
-- 三张 JPG 在续录前作为一个 `image.upload.json` 入队。三张照片与获准上传的 MP4 共用相同的 `eventId`。录像只写 `.mp4.part`，AI 开启时必须收到同事件具体鸟种且三图 HTTP 上报成功，才发布 MP4 并创建 `cloud_video.upload.json`。否定结果或入队后 120 秒仍未满足条件则停止并清理缓存。决策记录位于 `/run/ipcamera-ai/bird-<eventId>.json`；回传扩展见 `WIFI模块通讯/主控与WIFI属性联动协议.md` 第 6.1 节，需云端、Wi-Fi 和 APP 配合联调。
+- 三张 JPG 在续录前作为一个 `image.upload.json` 入队，和 MP4 共用 `eventId`。AI 开启时，当前联调版（`solutions/ipcamera/include/app_ipcam_event.h` 中 `BF01_REQUIRE_CLOUD_SPECIES=0`）在三张图片全部上传、合并 HTTP report 业务成功且录像录完后发布 MP4，创建 `cloud_video.upload.json`。仅 PUT 成功或 Wi-Fi ACK 不放行。联调期间仍处理 `bird_result`，但不以其结果决定是否上传。
+- 将开关改为 `1` 并重新编译恢复正式模式：还需同事件具体鸟种确认，否定结果会丢弃缓存。两种模式下，入队后 120 秒仍未满足条件则清理录像缓存。决策记录位于 `/run/ipcamera-ai/bird-<eventId>.json`；回传扩展见 `WIFI模块通讯/主控与WIFI属性联动协议.md` 第 6.1 节。
 - 默认录像 10 秒。支持 APP `pir_record_dur=0/10/20/30`；0 仅上传照片，不生成 MP4。`-1` 的 AI 动态时长缺少业务定义，返回非成功，不假装已经实现。
 - 事件时间由首张照片 PTS 与当前媒体 PTS 的差值映射至 Linux 时间。时钟未同步时，仅能在同一次 Linux 启动内恢复时间；跨启动且没有可信时间的任务暂停待核对，不伪造时间。
 - SD 未就绪沿用现有等待与缓存机制，不改成重新拍照。只为本次完整非空媒体生成 `.upload.json`，不扫描历史照片补造事件。

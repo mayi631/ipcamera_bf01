@@ -537,8 +537,8 @@ static int check_species(struct capture_task *task)
     int error = app_event_bird_status(capture_event);
     if (!error) {
         task->waiting_for_species = 0;
-        fprintf(stderr, "[capture] event=%s cloud identified species; video allowed\n",
-            app_event_text(capture_event, "eventId"));
+        fprintf(stderr, "[capture] event=%s image report accepted; video allowed mode=%s\n",
+            app_event_text(capture_event, "eventId"), BF01_REQUIRE_CLOUD_SPECIES ? "species" : "image_report");
     }
     return error;
 }
@@ -796,7 +796,7 @@ done:
         app_ipcam_Mbuf_DestoryReader(reader);
     free(frame.frameBuf);
     if (!error && complete && task->waiting_for_species) {
-        task_status(task, "waiting_for_species", 0);
+        task_status(task, BF01_REQUIRE_CLOUD_SPECIES ? "waiting_for_species" : "waiting_for_image_report", 0);
         while ((error = check_species(task)) == EAGAIN) {
             if (capture_cancelled()) {
                 error = ECANCELED;
@@ -1085,7 +1085,8 @@ wait_for_storage:
         if (decision == ENODATA || decision == ETIMEDOUT) {
             task.video[0] = 0;
             task.video_bytes = 0;
-            task_status(&task, decision == ENODATA ? "species_rejected" : "species_timeout", decision);
+            const char *timeout = BF01_REQUIRE_CLOUD_SPECIES ? "species_timeout" : "image_report_timeout";
+            task_status(&task, decision == ENODATA ? "species_rejected" : timeout, decision);
             app_ipcam_Storage_Release();
             return NULL;
         }

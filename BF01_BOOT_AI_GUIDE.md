@@ -61,7 +61,7 @@ test_image_3 = boot_ai_test/input_3.rgbp
 启动完成后直接重跑应用来代表新一轮上电流程。图片缺失、长度不符或读取失败，均拒绝
 并停录，不回退到镜头输入。不要同时启动会消费 `/dev/ipcm_anon` 的 `alios_cli`。
 
-检查 `/run/ipcamera-ai/status.ini` 的 `input_source=file_test`、`processed`、`bird_votes` 和 `storage_allowed`，以及 `/run/ipcamera-ai/result.json` 的三帧 PTS、得分和阈值。任务结果见 `/run/ipcamera-capture/status.ini`。本地通过后应新增三张 JPEG；启用录像且云端确认具体鸟种后才发布 MP4。未通过本地门控时不新增 SD 媒体。
+检查 `/run/ipcamera-ai/status.ini` 的 `input_source=file_test`、`processed`、`bird_votes` 和 `storage_allowed`，以及 `/run/ipcamera-ai/result.json` 的三帧 PTS、得分和阈值。任务结果见 `/run/ipcamera-capture/status.ini`。本地通过后应新增三张 JPEG；启用录像时，联调版在三图上报成功后发布 MP4，正式模式还需云端确认具体鸟种。未通过本地门控时不新增 SD 媒体。
 
 测试后恢复正式模式，必须重新构建并部署应用，不是只改 INI：
 
@@ -83,7 +83,7 @@ Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版
   │    └─ CHN1 640×640 RGB planar → 三张照片各自对应一帧，缓存在 RAM
   └─ bind → VPSS-GRP2 CHN0 1920×1440 → bind → VENC4 → 音视频 RAM 环形缓存
 大核 Linux 驱动/IPC 就绪 → 加载一次模型 → TPU 依次推理三帧
-  ├─ ≥2 票并获小核确认 → 上传三图、续录 → 云端确认具体鸟种后发布 MP4，否则丢弃录像
+  ├─ ≥2 票并获小核确认 → 上传三图、续录 → 三图上报成功后发布 MP4（正式模式还需确认具体鸟种）
   └─ 未检出/异常/超时 → 通知小核停录、丢弃缓存 → 不启动 SD 媒体落盘业务
 ```
 

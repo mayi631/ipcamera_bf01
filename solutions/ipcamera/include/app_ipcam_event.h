@@ -6,6 +6,9 @@
 #include "cJSON.h"
 
 #define APP_BIRD_TIMEOUT_MS 120000U
+#ifndef BF01_REQUIRE_CLOUD_SPECIES
+#define BF01_REQUIRE_CLOUD_SPECIES 0
+#endif
 #define APP_BURST_IMAGES 3
 #define APP_UPLOAD_WAKE "/run/ipcamera-ai/upload-pending"
 

@@ -494,10 +494,10 @@ int app_event_bird_status(const cJSON *event)
     int error = app_event_read_json(path, &state);
     if (!error || error == ENOENT) {
         const char *verdict = app_event_text(state, "verdict");
-        if (*verdict && strcmp(verdict, "identified"))
+        if (BF01_REQUIRE_CLOUD_SPECIES && *verdict && strcmp(verdict, "identified"))
             error = ENODATA;
-        else if (*verdict && *app_event_text(state, "species") &&
-            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(state, "reported")))
+        else if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(state, "reported")) &&
+            (!BF01_REQUIRE_CLOUD_SPECIES || (*verdict && *app_event_text(state, "species"))))
             error = 0;
         else
             error = bird_expired(event) ? ETIMEDOUT : EAGAIN;

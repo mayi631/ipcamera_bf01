@@ -239,6 +239,8 @@ Wi-Fi 回答：
 
 ### 6.1 三帧鸟种识别回传（主控已实现，Wi-Fi 和云端待确认）
 
+> 当前联调版 `BF01_REQUIRE_CLOUD_SPECIES=0`：AI 开启且本地投票通过时，三图 HTTP report 业务成功后即可放行同事件录像，不等待 `bird_result`，也不因否定结论阻止上传。回传及 ACK 格式不变。以下鸟种放行条件适用于恢复为 `1` 的正式模式。
+
 AI 开启时，主控按约 500 ms 间隔采集三帧。至少两帧判鸟后，三张图片共用同一个 `eventId`，逐张 prepare、PUT 并分别通知 `file/prepare`、`file/upload`。主控按拍摄顺序把三个文件合到一次 HTTP `purpose=image` 的 `files[]` 上报，成功后按 `fileId` 分别发送 `file/done`。请云端按 `params.eventId` 合并识别，同步 APP，并由 Wi-Fi 用现有 SDIO 请求通道转发**一个最终结论**，不是每张图各发一次。下列报文三选一：
 
 ```json
