@@ -6,6 +6,7 @@
 #include <string.h>
 #include "bf01_wifi_link.h"
 #include "app_ipcam_playback.h"
+#include "app_ipcam_stream.h"
 
 #define WIFI_QUEUE 8U
 #define WIFI_CACHE 8U
@@ -344,7 +345,7 @@ static int stream_valid(const cJSON *request, uint64_t now)
     if (!equals(item(request, "action"), "start") || !text(url, 1400) ||
         !integer(expiry, 1000000000000.0, 9999999999999.0) || expiry->valuedouble <= (double)now ||
         !equals(item(request, "channel"), "ch1") ||
-        (!equals(item(request, "profile"), "main") && !equals(item(request, "profile"), "sub")))
+        !app_ipcam_Stream_ProfileSize(item(request, "profile")))
         return 0;
     return (equals(item(request, "pushProtocol"), "RTSP") && !strncmp(url->valuestring, "rtsp://", 7)) ||
         (equals(item(request, "pushProtocol"), "RTMP") && !strncmp(url->valuestring, "rtmp://", 7));

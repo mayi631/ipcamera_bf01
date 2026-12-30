@@ -270,10 +270,12 @@ AI 开启时，主控按约 500 ms 间隔采集三帧。至少两帧判鸟后，
 | `pushProtocol` | `RTMP`、`RTSP` 或 `GB28181`。不认识则确认 `result` 为 1 |
 | `pushUrl` | 推流地址。过期或为空则确认 `result` 为 1，不推流 |
 | `channel` | 默认 `ch1` |
-| `profile` | `main` 或子码流。云端示例为 `main` |
+| `profile` | BF01 三档扩展：`QHD` = 2560×1440（2K），`FHD` = 1920×1080，`HD` = 1280×720。兼容 `main`（FHD）、`sub`（HD） |
 | `expireTime` | 13 位毫秒。当前时间已经超过它，确认 `result` 为 1 |
 
 主控确认 `result` 为 0 表示已经在推。摄像机未就绪则确认 `result` 为 2，不推流。
+
+BF01 使用 RTSP。切档时 Wi-Fi 用新的报文 `id` 再发一次 `action:"start"`，在 `profile` 中传目标档位，`streamId` 和 `pushUrl` 可以不变，不必先发 `stop`。同一流、同一地址、同一档位不重连；换档时主控切换现有编码通道，待新档首帧推送成功后才确认成功。
 
 停止：
 

@@ -76,8 +76,8 @@ Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版
 ## 运行顺序
 
 ```text
-上电，小核 RTOS 启动 VI 1920×1440@30
-  ├─ VPSS-GRP0 → 原有三路预览编码
+上电，小核 RTOS 启动 VI 2560×1440@30 WDR
+  ├─ VPSS-GRP0 → 16:9 全幅直播，QHD / FHD / HD
   ├─ 软件 Get/Send → VPSS-GRP1
   │    ├─ CHN0 1920×1440 NV21 → VENC3 JPEG → 三张照片缓存在 RAM
   │    └─ CHN1 640×640 RGB planar → 三张照片各自对应一帧，缓存在 RAM
@@ -152,9 +152,9 @@ CHN0，DEV1 每组有 CHN0–CHN2。原先将双输出 GRP1 放在 DEV0，导致
 
 | 逻辑组 | 硬件设备 | 输入/输出 |
 | --- | --- | --- |
-| GRP0 | DEV1 | VI bind；裁剪后 CHN0/1/2 三路预览，15 fps |
-| GRP1 | DEV1 | VI Get/Send；CHN0 1920×1440 JPEG，CHN1 640×640 RGB 识别 |
-| GRP2 | DEV0 | VI bind；CHN0 1920×1440 录像，30 fps |
+| GRP0 | DEV1 | VI bind；CHN0/1/2 全幅缩放至 2560×1440、1920×1080、1280×720，分别绑定 VENC2/0/1，15 fps |
+| GRP1 | DEV1 | VI Get/Send；居中裁剪 1920×1440 后，CHN0 输出 JPEG 输入，CHN1 输出 640×640 RGB 识别输入 |
+| GRP2 | DEV0 | VI bind；居中裁剪 1920×1440，CHN0 录像，30 fps |
 
 GRP0/GRP1 共享 DEV1 的离线处理能力，不改变图中的逻辑组编号、取帧位置及绑定。
 保留当前编码格式：三路预览 H.264、拍照 JPEG、早期录像 H.265；本次不改编码实现。

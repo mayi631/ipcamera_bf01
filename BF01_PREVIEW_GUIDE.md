@@ -1,5 +1,17 @@
 # BF01 拍照、MP4 录像与远程网络预览
 
+## BF01 三档直播（2K 版）
+
+本版需同时更新小核 `yoc.bin` 和 rootfs。GC4683 采用 2560×1440 WDR 30 fps，直播取全幅，不叠加时间戳。拍照、AI、开机录像统一从中央 1920×1440 区域取景。下文旧版本的 360p 和拍录配置仅作历史参考。
+
+| Wi-Fi `stream.start` 的 `profile` | 分辨率 | GRP0 通道 | VENC / RTSP session |
+| --- | --- | --- | --- |
+| `QHD` | 2560×1440 | 0 | 2 |
+| `FHD` / `main` | 1920×1080 | 1 | 0 |
+| `HD` / `sub` | 1280×720 | 2 | 1 |
+
+三路均为 H.264、15 fps、2000 kbps。用不同报文 `id` 和相同 `streamId`、`pushUrl` 依次请求三档，核对 `[live] publishing` 的 `channel`、`size` 和接收端解码尺寸。旧小核若无对应尺寸则返回失败，不用低分辨率冒充。冷启动还需回归三帧抓拍、AI 和 1920×1440 录像，核对小核内存与丢帧日志。
+
 ## 只读 rootfs 提前启动（2026-11-18）
 
 BF01 当前生产入口改为 `/app/auto.sh`，运行 `/app/ipcamera -i /app/param_config.ini`。

@@ -46,24 +46,49 @@ static int stopping(void)
     return result;
 }
 
+static APP_VENC_CHN_CFG_S *stream_encoder(unsigned int channel)
+{
+    APP_PARAM_VENC_CTX_S *venc = app_ipcam_Venc_Param_Get();
+    if (!venc || channel >= VENC_CHN_MAX || (int)channel >= venc->s32VencChnCnt)
+        return NULL;
+    APP_VENC_CHN_CFG_S *encoder = app_ipcam_VencChnCfg_Get((VENC_CHN)channel);
+    if (!encoder || !encoder->bEnable || !encoder->bStart || !(encoder->StreamTo & 1) ||
+        (encoder->enType != PT_H264 && encoder->enType != PT_H265) || encoder->enGopMode == VENC_GOPMODE_BIPREDB)
+        return NULL;
+    return encoder;
+}
+
+static int stream_resolve_channel(const struct app_live_size *size, unsigned int *channel)
+{
+    APP_PARAM_RTSP_T *rtsp = app_ipcam_Rtsp_Param_Get();
+    if (!rtsp || rtsp->session_cnt <= 0 || rtsp->session_cnt > RTSP_INSTANCE_NUM)
+        return EINVAL;
+    for (int session = 0; session < rtsp->session_cnt; ++session) {
+        APP_VENC_CHN_CFG_S *encoder = stream_encoder(rtsp->VencChn[session]);
+        if (encoder && encoder->u32Width == size->width && encoder->u32Height == size->height) {
+            *channel = rtsp->VencChn[session];
+            return 0;
+        }
+    }
+    fprintf(stderr, "[live] no active encoder for %ux%u\n", size->width, size->height);
+    return ENODEV;
+}
+
 static int stream_session(void)
 {
-    APP_VENC_CHN_CFG_S *encoder = app_ipcam_VencChnCfg_Get((VENC_CHN)stream_channel);
+    APP_VENC_CHN_CFG_S *encoder = stream_encoder(stream_channel);
+    if (!encoder)
+        return ENODEV;
     CVI_MBUF_HANDLE *reader = NULL;
     CVI_MEDIA_FRAME_INFO_T frame = {0};
     struct bf01_rtsp_publish *publisher = NULL;
     int error = 0;
-    if (!encoder || !encoder->bEnable || !encoder->bStart || !(encoder->StreamTo & 1) ||
-        (encoder->enType != PT_H264 && encoder->enType != PT_H265) || encoder->enGopMode == VENC_GOPMODE_BIPREDB)
-        error = ENODEV;
-    if (!error) {
-        reader = app_ipcam_Mbuf_CreateReader(encoder->VencChn, 1);
-        frame.frameBuf = malloc(CVI_MBUF_STREAM_MAX_SIZE);
-        if (!reader || !frame.frameBuf)
-            error = ENOMEM;
-        else if (CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE) != CVI_SUCCESS)
-            error = EIO;
-    }
+    reader = app_ipcam_Mbuf_CreateReader(encoder->VencChn, 1);
+    frame.frameBuf = malloc(CVI_MBUF_STREAM_MAX_SIZE);
+    if (!reader || !frame.frameBuf)
+        error = ENOMEM;
+    else if (CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE) != CVI_SUCCESS)
+        error = EIO;
     uint64_t progress = stream_clock();
     int first_frame_sent = 0;
     uint64_t previous_pts = 0;
@@ -167,8 +192,8 @@ static int stream_session(void)
             strcpy(stream_state, "pushing");
             stream_error = 0;
             stream_generation++;
-            fprintf(stderr, "[live] publishing streamId=%s channel=%u first_pts=%llu\n",
-                stream_id, stream_channel, (unsigned long long)previous_pts);
+            fprintf(stderr, "[live] publishing streamId=%s channel=%u size=%ux%u first_pts=%llu\n",
+                stream_id, stream_channel, encoder->u32Width, encoder->u32Height, (unsigned long long)previous_pts);
         }
         pthread_mutex_unlock(&stream_mutex);
     }
@@ -257,27 +282,31 @@ int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
     const cJSON *protocol = cJSON_GetObjectItemCaseSensitive(request, "pushProtocol");
     const cJSON *profile = cJSON_GetObjectItemCaseSensitive(request, "profile");
     const cJSON *expiry = cJSON_GetObjectItemCaseSensitive(request, "expireTime");
+    unsigned int requested_channel = 0;
     if (!cJSON_IsString(action) || !cJSON_IsString(identity) || !*identity->valuestring ||
         strlen(identity->valuestring) >= sizeof(stream_id))
         return EINVAL;
     if (!strcmp(action->valuestring, "start")) {
+        const struct app_live_size *size = app_ipcam_Stream_ProfileSize(profile);
         if (!cJSON_IsString(url) || strncmp(url->valuestring, "rtsp://", 7) ||
-            strlen(url->valuestring) >= sizeof(stream_url) ||
-            !cJSON_IsString(profile) || (strcmp(profile->valuestring, "main") && strcmp(profile->valuestring, "sub")) ||
+            strlen(url->valuestring) >= sizeof(stream_url) || !size ||
             !cJSON_IsString(protocol) || strcmp(protocol->valuestring, "RTSP"))
             return ENOTSUP;
         if (!cJSON_IsNumber(expiry) ||
             !(expiry->valuedouble >= 1000000000000.0 && expiry->valuedouble <= 9999999999999.0) ||
             expiry->valuedouble <= (double)app_event_realtime())
             return ESTALE;
-        int mode_error = app_event_set_live(1);
+        int mode_error = stream_resolve_channel(size, &requested_channel);
+        if (!mode_error)
+            mode_error = app_event_set_live(1);
         if (!mode_error)
             mode_error = app_ipcam_Capture_Quiesce();
         if (!mode_error)
             mode_error = app_ipcam_Jpeg_Quiesce();
         if (mode_error)
             return mode_error;
-    }
+    } else if (strcmp(action->valuestring, "stop"))
+        return ENOTSUP;
     pthread_mutex_lock(&stream_mutex);
     if (stream_joinable && !stream_running) {
         pthread_join(stream_thread, NULL);
@@ -301,47 +330,42 @@ int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
             error = app_ipcam_Jpeg_Quiesce();
         if (!error)
             error = app_event_set_live(0);
-    } else if (strcmp(action->valuestring, "start") || !cJSON_IsString(url) ||
-        strlen(url->valuestring) >= sizeof(stream_url) || strncmp(url->valuestring, "rtsp://", 7) ||
-        !cJSON_IsString(protocol) || strcmp(protocol->valuestring, "RTSP") || !cJSON_IsString(profile)) {
-        error = ENOTSUP;
     } else if (stream_running) {
-        if (strcmp(stream_id, identity->valuestring) || strcmp(stream_url, url->valuestring)) {
+        if (stream_channel != requested_channel || strcmp(stream_id, identity->valuestring) ||
+            strcmp(stream_url, url->valuestring)) {
+            if (!stream_stopping && stream_channel != requested_channel)
+                fprintf(stderr, "[live] switch profile=%s channel=%u->%u\n",
+                    profile->valuestring, stream_channel, requested_channel);
             stream_stopping = 1;
             strcpy(stream_state, "stopping");
             error = EINPROGRESS;
         } else
             error = !strcmp(stream_state, "pushing") ? 0 : EINPROGRESS;
-    } else if (!strcmp(stream_id, identity->valuestring) && !strcmp(stream_url, url->valuestring) &&
+    } else if (stream_channel == requested_channel && !strcmp(stream_id, identity->valuestring) &&
+        !strcmp(stream_url, url->valuestring) &&
         !strcmp(stream_state, "fail") && !stream_retryable(stream_error)) {
         error = stream_error ? stream_error : EIO;
     } else {
-        APP_PARAM_RTSP_T *rtsp = app_ipcam_Rtsp_Param_Get();
-        unsigned int session = !strcmp(profile->valuestring, "main") ? 0 : 1;
-        if ((!strcmp(profile->valuestring, "main") || !strcmp(profile->valuestring, "sub")) &&
-            session < (unsigned int)rtsp->session_cnt && session < RTSP_INSTANCE_NUM) {
-            stream_channel = rtsp->VencChn[session];
-            strcpy(stream_id, identity->valuestring);
-            strcpy(stream_url, url->valuestring);
-            strcpy(stream_state, "starting");
-            stream_error = 0;
-            stream_stopping = 0;
-            stream_frames = 0;
-            stream_reconnects = 0;
-            stream_expiry = (uint64_t)expiry->valuedouble;
-            stream_generation++;
-            stream_running = 1;
-            error = pthread_create(&stream_thread, NULL, stream_worker, NULL);
-            if (!error) {
-                stream_joinable = 1;
-                error = EINPROGRESS;
-            } else {
-                stream_running = 0;
-                stream_error = error;
-                strcpy(stream_state, "fail");
-            }
-        } else
-            error = EINVAL;
+        stream_channel = requested_channel;
+        strcpy(stream_id, identity->valuestring);
+        strcpy(stream_url, url->valuestring);
+        strcpy(stream_state, "starting");
+        stream_error = 0;
+        stream_stopping = 0;
+        stream_frames = 0;
+        stream_reconnects = 0;
+        stream_expiry = (uint64_t)expiry->valuedouble;
+        stream_generation++;
+        stream_running = 1;
+        error = pthread_create(&stream_thread, NULL, stream_worker, NULL);
+        if (!error) {
+            stream_joinable = 1;
+            error = EINPROGRESS;
+        } else {
+            stream_running = 0;
+            stream_error = error;
+            strcpy(stream_state, "fail");
+        }
     }
     pthread_mutex_unlock(&stream_mutex);
     app_ipcam_Stream_Status(reply);
