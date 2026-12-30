@@ -46,6 +46,8 @@ ifeq ($(CONFIG_RESOURCE_INSTALL_FBM_CV1815JA_BF01_GC4683),y)
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-wifi $(APP_INSTALL_DIR)/bf01-wifi
 	@install -m 644 $(APP_RESOURCE_DIR)/preview/bf01-boot-priority $(APP_INSTALL_DIR)/bf01-boot-priority
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-poweroff $(APP_INSTALL_DIR)/bf01-poweroff
+	@install -m 644 $(APP_RESOURCE_DIR)/preview/bf01-wait.sh $(APP_INSTALL_DIR)/bf01-wait.sh
+	@install -m 755 $(APP_RESOURCE_DIR)/preview/P01syslog $(APP_INSTALL_DIR)/P01syslog
 	@install -m 755 $(APP_RESOURCE_DIR)/preview/bf01-sdio-up.sh $(APP_INSTALL_DIR)/wifi/bf01-sdio-up.sh
 	@install -m 755 $(TARGET_OUT_DIR)/bf01-wifi-driver/atbm_wifi_ctl $(APP_INSTALL_DIR)/wifi/
 	@install -m 644 $(TARGET_OUT_DIR)/bf01-wifi-driver/atbm6461_wifi_sdio.ko $(APP_INSTALL_DIR)/wifi/

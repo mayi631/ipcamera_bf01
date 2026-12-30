@@ -105,13 +105,12 @@ case "${1:-status}" in
         ;;
     stop)
         if running; then
+            . "$BASE/bf01-wait.sh"
             kill -TERM "$SERVICE_PID"
-            COUNT=0
-            while kill -0 "$SERVICE_PID" 2>/dev/null; do
-                [ "$COUNT" -lt 20 ] || { echo 'Service is still completing an SDIO exchange' >&2; exit 1; }
-                sleep 1
-                COUNT=$((COUNT + 1))
-            done
+            bf01_wait_until 20 bf01_pid_gone "$SERVICE_PID" || {
+                echo 'Service is still completing an SDIO exchange' >&2
+                exit 1
+            }
         fi
         ;;
     status) exec "$BASE/ipcamera" --wifi-status ;;

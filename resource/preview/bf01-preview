@@ -234,13 +234,10 @@ case "$ACTION" in
             esac
         fi
         if supervisor_running; then
+            . "$BASE/bf01-wait.sh"
             kill -TERM "$SUPERVISOR_PID" || fail 'cannot stop ipcamera'
-            COUNT=0
-            while kill -0 "$SUPERVISOR_PID" 2>/dev/null; do
-                [ "$COUNT" -lt 90 ] || fail 'stop still in progress; do not start another media process'
-                sleep 1
-                COUNT=$((COUNT + 1))
-            done
+            bf01_wait_until 90 bf01_pid_gone "$SUPERVISOR_PID" ||
+                fail 'stop still in progress; do not start another media process'
         fi
         echo 'Live preview stopped'
         ;;

@@ -9,6 +9,7 @@ case "$1" in
         "$BASE/auto.sh" >/run/bf01-preview-boot.log 2>&1 </dev/null &
         ;;
     stop)
+        . "$BASE/bf01-wait.sh"
         mkdir -p /run/bf01-preview
         touch /run/bf01-preview/supervisor.stop
         if [ -r /run/bf01-preview/supervisor.pid ]; then
@@ -17,12 +18,10 @@ case "$1" in
                 ''|*[!0-9]*|0|1) ;;
                 *)
                     kill -TERM "$SUPERVISOR" 2>/dev/null || true
-                    WAIT=0
-                    while kill -0 "$SUPERVISOR" 2>/dev/null; do
-                        [ "$WAIT" -lt 30 ] || { echo 'Camera supervisor is still stopping' >&2; exit 1; }
-                        sleep 1
-                        WAIT=$((WAIT + 1))
-                    done
+                    bf01_wait_until 30 bf01_pid_gone "$SUPERVISOR" || {
+                        echo 'Camera supervisor is still stopping' >&2
+                        exit 1
+                    }
                     ;;
             esac
         fi

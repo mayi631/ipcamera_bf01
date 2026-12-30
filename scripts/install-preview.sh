@@ -37,7 +37,7 @@ ROOTFS=$(CDPATH= cd -- "$ROOTFS" && pwd)
     echo 'Refusing to replace an existing /usr/bin/bf01-preview file' >&2
     exit 1
 }
-for FILE in ipcamera param_config.ini bf01_atbm_ap bf01-preview bf01-wifi bf01-poweroff bf01-boot-priority wifi/bf01-sdio-up.sh wifi/atbm_wifi_ctl wifi/atbm6461_wifi_sdio.ko wifi/cfg80211.ko ap.conf capture.ini boot_ai.ini cloud.ini cloud-ca.pem yolov5s_cv181x_bf16.cvimodel lib/libcviruntime.so lib/libcvikernel.so lib/libssl.so.1.1 lib/libcrypto.so.1.1; do
+for FILE in ipcamera param_config.ini bf01_atbm_ap bf01-preview bf01-wifi bf01-poweroff bf01-wait.sh bf01-boot-priority wifi/bf01-sdio-up.sh wifi/atbm_wifi_ctl wifi/atbm6461_wifi_sdio.ko wifi/cfg80211.ko ap.conf capture.ini boot_ai.ini cloud.ini cloud-ca.pem yolov5s_cv181x_bf16.cvimodel lib/libcviruntime.so lib/libcvikernel.so lib/libssl.so.1.1 lib/libcrypto.so.1.1; do
     [ -f "$SOURCE/$FILE" ] || { echo "Missing $SOURCE/$FILE; build and install IPC first" >&2; exit 1; }
 done
 if [ -n "$AP_CONFIG" ]; then
@@ -57,6 +57,7 @@ for id in 01 02 03 04 05 06 07; do
 done
 install -m 755 "$SOURCE/ipcamera" "$SOURCE/bf01_atbm_ap" "$SOURCE/bf01-preview" "$DEST/"
 install -m 755 "$SOURCE/bf01-poweroff" "$DEST/"
+install -m 644 "$SOURCE/bf01-wait.sh" "$DEST/"
 install -m 644 "$SOURCE/param_config.ini" "$DEST/param_config.ini"
 install -m 644 "$SOURCE/bf01-boot-priority" "$DEST/bf01-boot-priority"
 install -m 600 "$SOURCE/capture.ini" "$DEST/capture.ini"
@@ -74,6 +75,9 @@ install -m 644 "$SOURCE/cloud-ca.pem" "$DEST/cloud-ca.pem"
 install -m 600 "${AP_CONFIG:-$SOURCE/ap.conf}" "$DEST/ap.conf"
 printf '%s\n' "$BOOT_MODE" > "$DEST/boot.mode"
 install -m 755 "$RESOURCE/S99zpreview" "$ROOTFS/etc/init.d/S99zpreview"
+if [ -f "$ROOTFS/etc/init.d/P01syslog" ]; then
+    install -m 755 "$RESOURCE/P01syslog" "$ROOTFS/etc/init.d/P01syslog"
+fi
 install -m 755 "$RESOURCE/auto.sh.example" "$DEST/auto.sh"
 ln -sfn /app/bf01-preview "$ROOTFS/usr/bin/bf01-preview"
 echo "Staged read-only application bundle under $DEST; factory boot=$BOOT_MODE"

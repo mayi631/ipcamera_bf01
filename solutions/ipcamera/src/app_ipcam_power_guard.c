@@ -1,10 +1,12 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "app_ipcam_gpio.h"
@@ -28,7 +30,7 @@ static void app_ipcam_PowerGuard_RequestPoweroff(void)
     int status;
     int result;
     const char *command = "/app/bf01-poweroff";
-    char *arguments[] = { "bf01-poweroff", NULL };
+    char *arguments[] = { "bf01-poweroff", "--gpio", NULL };
 
     if (access(command, X_OK) != 0)
         command = "/mnt/data/bf01-poweroff";
@@ -38,6 +40,7 @@ static void app_ipcam_PowerGuard_RequestPoweroff(void)
         fprintf(stderr, "[power-guard] shutdown helper missing; Wi-Fi unload skipped\n");
         command = "/sbin/poweroff";
         arguments[0] = "poweroff";
+        arguments[1] = NULL;
     }
     fprintf(stderr, "[power-guard] GPIOA29 is low; executing %s\n", command);
     result = posix_spawnattr_init(&attributes);
@@ -81,6 +84,14 @@ static void *app_ipcam_PowerGuard_Thread(void *arg)
             fprintf(stderr, "[power-guard] GPIOA29 read failed; poweroff not triggered\n");
         } else if (value == CVI_GPIO_VALUE_L && !g_power_guard_triggered) {
             g_power_guard_triggered = 1;
+            struct timespec now;
+            clock_gettime(CLOCK_BOOTTIME, &now);
+            int console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+            if (console >= 0) {
+                dprintf(console, "[poweroff uptime=%ld.%03lds] GPIOA29 low\n",
+                    (long)now.tv_sec, now.tv_nsec / 1000000L);
+                close(console);
+            }
             app_ipcam_PowerGuard_RequestPoweroff();
             break;
         }

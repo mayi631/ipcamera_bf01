@@ -2,6 +2,7 @@
 
 umask 077
 [ "$(id -u)" = 0 ] || exit 1
+. "$(dirname -- "$0")/bf01-wait.sh"
 RUN=/run/bf01-poweroff
 MODULE=atbm6461_wifi_sdio
 mkdir -p "$RUN" /run/bf01-preview /run/atbm_wifi /run/ipcamera-wifi || exit 1
@@ -38,6 +39,32 @@ consumers()
     done
 }
 
+consumers_gone()
+{
+    OWNERS=$(consumers)
+    [ -z "$OWNERS" ]
+}
+
+fast_poweroff()
+{
+    flock -n 6 || { log_stage 'storage busy; retaining normal shutdown'; return 1; }
+    if grep -q ' /mnt/sd ' /proc/mounts; then
+        sync -f /mnt/sd && umount /mnt/sd || return 1
+    fi
+    if grep -q ' /var/log ' /proc/mounts; then
+        /etc/init.d/P01syslog stop || return 1
+    fi
+    sync -f /mnt/data && umount /mnt/data || return 1
+    awk '
+        $2 == "/" && $3 == "squashfs" && $4 ~ /^ro,/ { root = 1; next }
+        $3 !~ /^(devtmpfs|proc|devpts|tmpfs|sysfs|debugfs|configfs|functionfs)$/ { print "unexpected mount:", $2; bad = 1 }
+        END { exit (!root || bad) }
+    ' /proc/mounts || return 1
+    log_stage 'storage unmounted; requesting kernel power-off'
+    /sbin/poweroff -f
+    log_stage "kernel power-off returned status=$?"
+}
+
 log_stage "shutdown requested; boot_id=$(cat /proc/sys/kernel/random/boot_id)"
 log_stage 'automatic camera/Wi-Fi restart disabled until next boot'
 for STATE in /sys/bus/sdio/devices/mmc1:*:1/bf01_startup_state; do
@@ -50,24 +77,13 @@ for STATE in /sys/bus/sdio/devices/mmc1:*:1/bf01_startup_state; do
     fi
 done
 log_stage 'waiting for Wi-Fi startup locks'
-COUNT=0
 exec 8>/run/ipcamera-wifi/start.lock
-while ! flock -n 8; do
-    [ "$COUNT" -lt 5 ] || break
-    sleep 1
-    COUNT=$((COUNT + 1))
-done
 START_IDLE=0
-flock -n 8 && START_IDLE=1
-COUNT=0
+bf01_wait_until 5 flock -n 8 && START_IDLE=1
 exec 9>/run/atbm_wifi/control.lock
-while ! flock -n 9; do
-    [ "$COUNT" -lt 5 ] || break
-    sleep 1
-    COUNT=$((COUNT + 1))
-done
 CONTROL_IDLE=0
-flock -n 9 && CONTROL_IDLE=1
+bf01_wait_until 5 flock -n 9 && CONTROL_IDLE=1
+SDIO_READY=0
 if [ "$CONTROL_IDLE" -eq 0 ] || [ "$START_IDLE" -eq 0 ]; then
     log_stage 'SDIO startup controller still busy; not racing module removal'
 else
@@ -77,32 +93,20 @@ else
         log_stage "stopping SDIO consumer pid=$OWNER"
         kill -TERM "$OWNER" 2>/dev/null || true
     done
-    COUNT=0
-    while [ -n "$(consumers)" ] && [ "$COUNT" -lt 5 ]; do
-        sleep 1
-        COUNT=$((COUNT + 1))
-    done
-    for OWNER in $(consumers); do
-        log_stage "SDIO consumer still holds device; sending SIGKILL pid=$OWNER"
-        kill -KILL "$OWNER" 2>/dev/null || true
-    done
-    COUNT=0
-    while [ -n "$(consumers)" ] && [ "$COUNT" -lt 2 ]; do
-        sleep 1
-        COUNT=$((COUNT + 1))
-    done
-    if [ -n "$(consumers)" ]; then
+    if ! bf01_wait_until 5 consumers_gone; then
+        for OWNER in $(consumers); do
+            log_stage "SDIO consumer still holds device; sending SIGKILL pid=$OWNER"
+            kill -KILL "$OWNER" 2>/dev/null || true
+        done
+        bf01_wait_until 2 consumers_gone || true
+    fi
+    if ! consumers_gone; then
         log_stage 'SDIO consumers still hold device; unload not attempted'
     elif [ -d "/sys/module/$MODULE" ]; then
         log_stage "unloading $MODULE (without force)"
         rmmod "$MODULE" &
         REMOVE_PID=$!
-        COUNT=0
-        while kill -0 "$REMOVE_PID" 2>/dev/null && [ "$COUNT" -lt 10 ]; do
-            sleep 1
-            COUNT=$((COUNT + 1))
-        done
-        if kill -0 "$REMOVE_PID" 2>/dev/null; then
+        if ! bf01_wait_until 10 bf01_pid_gone "$REMOVE_PID"; then
             log_stage "module unload timed out after 10s; pid=$REMOVE_PID"
             cat "/proc/$REMOVE_PID/wchan" "/proc/$REMOVE_PID/syscall" 2>/dev/null
             kill -KILL "$REMOVE_PID" 2>/dev/null || true
@@ -110,17 +114,27 @@ else
             wait "$REMOVE_PID"
             RESULT=$?
             if [ "$RESULT" -eq 0 ] && [ ! -d "/sys/module/$MODULE" ]; then
+                SDIO_READY=1
                 log_stage 'Wi-Fi driver unloaded; reboot notifier removed'
             else
                 log_stage "Wi-Fi driver unload failed: status=$RESULT; shutdown not verified"
             fi
         fi
     else
+        SDIO_READY=1
         log_stage 'Wi-Fi driver not loaded; nothing to unload'
     fi
 fi
 if [ -d "/sys/module/$MODULE" ]; then
     log_stage 'WARNING: Wi-Fi driver remains loaded; kernel shutdown may still block'
+elif [ "${1:-}" = --gpio ] && [ "$PPID" -gt 1 ] && [ "/proc/$PPID/exe" -ef /app/ipcamera ] &&
+    [ "$SDIO_READY" -eq 1 ] && [ -f /run/bf01-preview/camera-loop.ready ] &&
+    [ -f /run/ipcamera-storage/access.lock ] && [ ! -e /proc/swaps ] &&
+    grep -q ' /mnt/data ubifs ' /proc/mounts; then
+    log_stage 'GPIO fast shutdown; closing DATA log before storage checks'
+    exec >>"$RUN/shutdown.log" 2>&1
+    fast_poweroff 6>>/run/ipcamera-storage/access.lock
+    log_stage 'fast shutdown incomplete; falling back to init'
 fi
 log_stage 'executing /sbin/poweroff via init'
 /sbin/poweroff

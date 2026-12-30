@@ -1,0 +1,35 @@
+#!/bin/sh
+${CVI_SHOPTS}
+
+logging_stopped()
+{
+    ! pidof klogd syslogd >/dev/null
+}
+
+case "$1" in
+  start)
+    mkdir -p /mnt/data/log
+    mount /mnt/data/log /var/log
+    printf "Starting klogd: "
+    start-stop-daemon -b -S -q --exec /sbin/klogd
+    [ $? = 0 ] && echo "OK" || echo "FAIL"
+    printf "Starting syslogd: "
+    start-stop-daemon -b -S -q --exec /sbin/syslogd -- -b 1 -s 64
+    [ $? = 0 ] && echo "OK" || echo "FAIL"
+  ;;
+  stop)
+    . /app/bf01-wait.sh
+    printf "Stopping logging: "
+    start-stop-daemon -K -p /var/run/klogd.pid
+    start-stop-daemon -K -p /var/run/syslogd.pid
+    bf01_wait_until 1 logging_stopped || echo 'Log daemon still running after 1s' >&2
+    umount /var/log && echo "OK"
+  ;;
+  restart)
+    printf "Restarting logging: "
+    $0 stop
+    sleep 1
+    $0 start
+    echo "OK"
+  ;;
+esac
