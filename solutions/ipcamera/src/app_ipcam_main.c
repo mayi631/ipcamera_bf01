@@ -54,6 +54,18 @@ static int boot_capture_allowed = 1;
  **************************************************************************/
 static int app_ipcam_Exit(void);
 
+#ifdef BF01_BOOT_CAPTURE
+static void discard_boot_media_for_live(void)
+{
+    int ai_error = app_ipcam_BootAi_Discard();
+    int photo_error = app_ipcam_BootCapture_Discard();
+    int video_error = app_ipcam_BootVideo_Stop();
+    boot_capture_allowed = 0;
+    fprintf(stderr, "[live] boot media discarded: ai=%d photo=%d video=%d audio_released=%d\n",
+        ai_error, photo_error, video_error, app_ipcam_BootVideo_AudioReleased());
+}
+#endif
+
 static int app_ipcam_Peripheral_Init(void)
 {
     /* do peripheral Init here */
@@ -400,10 +412,7 @@ int main(int argc, char *argv[])
         if (!app_event_boot_cancelled())
             gate_result = boot_ai_enabled ? app_ipcam_BootAi_Run() : app_ipcam_BootAi_Bypass();
         if (app_event_boot_cancelled()) {
-            app_ipcam_BootAi_Discard();
-            app_ipcam_BootCapture_Discard();
-            app_ipcam_BootVideo_Stop();
-            boot_capture_allowed = 0;
+            discard_boot_media_for_live();
         } else if (gate_result) {
             fprintf(stderr, "[boot-ai] gate closed: error=%d; stop recording, no SD media writes\n", gate_result);
             app_ipcam_BootVideo_UnInit();
@@ -444,8 +453,14 @@ int main(int argc, char *argv[])
     APP_CHK_RET(app_ipcam_Venc_Start(APP_VENC_ALL), "start video processing");
 
     APP_CHK_RET(app_ipcam_Storage_Start(), "start SD storage monitor");
-    if (!live_only && boot_capture_allowed && !app_event_boot_cancelled()) {
-        APP_CHK_RET(app_ipcam_Capture_Start(), "start boot capture workflow");
+    if (!live_only && boot_capture_allowed) {
+        if (app_event_boot_cancelled()) {
+#ifdef BF01_BOOT_CAPTURE
+            discard_boot_media_for_live();
+#endif
+        } else {
+            APP_CHK_RET(app_ipcam_Capture_Start(), "start boot capture workflow");
+        }
     }
 
     int wifiCameraError = app_ipcam_WifiCamera_Start();
