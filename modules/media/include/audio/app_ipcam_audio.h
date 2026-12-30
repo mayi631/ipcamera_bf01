@@ -133,6 +133,7 @@ int app_ipcam_Audio_SdkRelease(void);
 int app_ipcam_Audio_CaptureInit(void);
 int app_ipcam_Audio_CaptureUnInit(void);
 int app_ipcam_Audio_CaptureBegin(void);
+int app_ipcam_Audio_CaptureBeginLive(void);
 int app_ipcam_Audio_CaptureRead(APP_AUDIO_PCM_FRAME *frame);
 void app_ipcam_Audio_CaptureEnd(void);
 int app_ipcam_Audio_AoPlay(char *pAudioFile, AUDIO_AO_PLAY_TYPE_E eAoType);

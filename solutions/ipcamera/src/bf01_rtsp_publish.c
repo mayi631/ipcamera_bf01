@@ -13,29 +13,35 @@
 #include <unistd.h>
 #include "bf01_rtsp_publish.h"
 
-struct bf01_rtsp_publish {
-    int descriptor;
-    int codec;
-    unsigned int cseq;
+struct rtp_track {
+    unsigned int payload_type;
+    unsigned int rate;
     unsigned int channel;
     unsigned int rtcp_channel;
     uint16_t sequence;
     uint32_t ssrc;
     uint32_t timestamp;
+    uint64_t last_report;
+    uint32_t packets;
+    uint32_t octets;
+};
+
+struct bf01_rtsp_publish {
+    int descriptor;
+    int codec;
+    unsigned int cseq;
+    struct rtp_track video;
+    struct rtp_track audio;
     uint64_t first_pts;
     int have_pts;
     uint64_t clock_pts;
     uint64_t clock_realtime_us;
     uint64_t clock_monotonic_us;
     int have_clock;
-    uint64_t last_report;
     unsigned char report_header[4];
     size_t report_header_length;
     size_t report_remaining;
-    uint32_t packets;
-    uint32_t octets;
     char url[1600];
-    char track[1632];
     char session[128];
 };
 
@@ -170,6 +176,12 @@ static int header_value(const char *response, const char *name, char *value, siz
     return ENOENT;
 }
 
+static int report_channel(const struct bf01_rtsp_publish *publisher, unsigned int channel)
+{
+    return channel == publisher->video.rtcp_channel ||
+        (publisher->audio.rate && channel == publisher->audio.rtcp_channel);
+}
+
 static int finish_report(struct bf01_rtsp_publish *publisher, uint64_t deadline)
 {
     if (publisher->report_header_length) {
@@ -177,7 +189,7 @@ static int finish_report(struct bf01_rtsp_publish *publisher, uint64_t deadline)
             sizeof(publisher->report_header) - publisher->report_header_length, 0, deadline);
         if (error)
             return error;
-        if (publisher->report_header[0] != '$' || publisher->report_header[1] != publisher->rtcp_channel)
+        if (publisher->report_header[0] != '$' || !report_channel(publisher, publisher->report_header[1]))
             return EPROTO;
         publisher->report_remaining = ((size_t)publisher->report_header[2] << 8) |
             publisher->report_header[3];
@@ -273,20 +285,26 @@ static int request(struct bf01_rtsp_publish *publisher, const char *method,
     if (status != 200)
         return status == 401 || status == 403 ? EACCES : EPROTO;
     if (!strcmp(method, "SETUP")) {
+        struct rtp_track *track = *publisher->session ? &publisher->audio : &publisher->video;
         if (header_value(message, "Session", value, sizeof(value)))
             return EPROTO;
         char *separator = strchr(value, ';');
         if (separator)
             *separator = 0;
-        if (!*value || strlen(value) >= sizeof(publisher->session))
+        if (!*value || strlen(value) >= sizeof(publisher->session) ||
+            (*publisher->session && strcmp(publisher->session, value)))
             return EPROTO;
         strcpy(publisher->session, value);
         if (header_value(message, "Transport", value, sizeof(value)) ||
             !strcasestr(value, "RTP/AVP/TCP"))
             return EPROTO;
         const char *channels = strcasestr(value, "interleaved=");
-        if (!channels || sscanf(channels + 12, "%u-%u", &publisher->channel, &publisher->rtcp_channel) != 2 ||
-            publisher->channel > 255 || publisher->rtcp_channel > 255 || publisher->channel == publisher->rtcp_channel)
+        if (!channels || sscanf(channels + 12, "%u-%u", &track->channel, &track->rtcp_channel) != 2 ||
+            track->channel > 255 || track->rtcp_channel > 255 || track->channel == track->rtcp_channel)
+            return EPROTO;
+        if (track == &publisher->audio && (track->channel == publisher->video.channel ||
+            track->channel == publisher->video.rtcp_channel || track->rtcp_channel == publisher->video.channel ||
+            track->rtcp_channel == publisher->video.rtcp_channel))
             return EPROTO;
     }
     return 0;
@@ -356,7 +374,8 @@ static int base64(const unsigned char *data, size_t length, char *encoded, size_
 }
 
 int bf01_rtsp_publish_open(struct bf01_rtsp_publish **output, const char *url,
-    int codec, unsigned int width, unsigned int height, const unsigned char *frame, size_t length, uint64_t pts)
+    int codec, unsigned int width, unsigned int height, const unsigned char *frame, size_t length, uint64_t pts,
+    int with_audio)
 {
     if (!output || !url || strlen(url) >= 1600 || !frame || !length || (codec != 264 && codec != 265))
         return EINVAL;
@@ -365,6 +384,9 @@ int bf01_rtsp_publish_open(struct bf01_rtsp_publish **output, const char *url,
     const char *query = strchr(url, '?');
     size_t base_length = query ? (size_t)(query - url) : strlen(url);
     snprintf(track, sizeof(track), "%.*s%strackID=0%s",
+        (int)base_length, url, base_length && url[base_length - 1] == '/' ? "" : "/", query ? query : "");
+    char audio_track[1632];
+    snprintf(audio_track, sizeof(audio_track), "%.*s%strackID=1%s",
         (int)base_length, url, base_length && url[base_length - 1] == '/' ? "" : "/", query ? query : "");
     char parameters[3][1400] = {{0}};
     char profile[7] = "";
@@ -396,13 +418,21 @@ int bf01_rtsp_publish_open(struct bf01_rtsp_publish **output, const char *url,
     else
         snprintf(format, sizeof(format), "a=fmtp:96 sprop-vps=%s;sprop-sps=%s;sprop-pps=%s\r\n",
             parameters[0], parameters[1], parameters[2]);
-    char sdp[5000];
+    char sdp[8192];
     int count = snprintf(sdp, sizeof(sdp),
         "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=BF01 live\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n"
         "a=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H%d/90000\r\n%sa=framesize:96 %u-%u\r\na=control:%s\r\n",
         codec, format, width, height, track);
     if (count < 0 || (size_t)count >= sizeof(sdp))
         return EOVERFLOW;
+    if (with_audio) {
+        size_t available = sizeof(sdp) - count;
+        int written = snprintf(sdp + count, available,
+            "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n"
+            "a=ptime:20\r\na=control:%s\r\n", audio_track);
+        if (written < 0 || (size_t)written >= available)
+            return EOVERFLOW;
+    }
     struct bf01_rtsp_publish *publisher = calloc(1, sizeof(*publisher));
     if (!publisher)
         return ENOMEM;
@@ -416,19 +446,25 @@ int bf01_rtsp_publish_open(struct bf01_rtsp_publish **output, const char *url,
         error, (unsigned long long)(publish_clock() - started));
     if (!error) {
         strcpy(publisher->url, url);
-        strcpy(publisher->track, track);
+        uint32_t seed;
         int random = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-        if (random < 0 || read(random, &publisher->ssrc, sizeof(publisher->ssrc)) != sizeof(publisher->ssrc))
-            publisher->ssrc = (uint32_t)(publish_clock() ^ getpid());
+        if (random < 0 || read(random, &seed, sizeof(seed)) != sizeof(seed))
+            seed = (uint32_t)(publish_clock() ^ getpid());
         if (random >= 0)
             close(random);
-        publisher->sequence = (uint16_t)publisher->ssrc;
-        publisher->timestamp = publisher->ssrc;
+        publisher->video = (struct rtp_track){ .payload_type = 96, .rate = 90000,
+            .ssrc = seed, .sequence = (uint16_t)seed, .timestamp = seed };
+        if (with_audio)
+            publisher->audio = (struct rtp_track){ .payload_type = 8, .rate = 8000,
+                .ssrc = ~seed, .sequence = (uint16_t)~seed, .timestamp = ~seed };
         error = request(publisher, "ANNOUNCE", publisher->url, "Content-Type: application/sdp\r\n", sdp, 10000);
     }
     if (!error)
-        error = request(publisher, "SETUP", publisher->track,
+        error = request(publisher, "SETUP", track,
             "Transport: RTP/AVP/TCP;unicast;interleaved=0-1;mode=record\r\n", NULL, 2000);
+    if (!error && with_audio)
+        error = request(publisher, "SETUP", audio_track,
+            "Transport: RTP/AVP/TCP;unicast;interleaved=2-3;mode=record\r\n", NULL, 2000);
     if (!error)
         error = request(publisher, "RECORD", publisher->url, "Range: npt=0.000-\r\n", NULL, 2000);
     if (error) {
@@ -440,7 +476,7 @@ int bf01_rtsp_publish_open(struct bf01_rtsp_publish **output, const char *url,
     return 0;
 }
 
-static int packet(struct bf01_rtsp_publish *publisher, const unsigned char *payload,
+static int packet(struct bf01_rtsp_publish *publisher, struct rtp_track *track, const unsigned char *payload,
     size_t length, const unsigned char *fragment, size_t fragment_length,
     uint32_t timestamp, int marker, uint64_t deadline)
 {
@@ -449,14 +485,14 @@ static int packet(struct bf01_rtsp_publish *publisher, const unsigned char *payl
     if (rtp_length + 4 > sizeof(data))
         return EOVERFLOW;
     data[0] = '$';
-    data[1] = (unsigned char)publisher->channel;
+    data[1] = (unsigned char)track->channel;
     data[2] = (unsigned char)(rtp_length >> 8);
     data[3] = (unsigned char)rtp_length;
     data[4] = 0x80;
-    data[5] = (unsigned char)(96 | (marker ? 0x80 : 0));
-    uint16_t sequence = htons(publisher->sequence++);
+    data[5] = (unsigned char)(track->payload_type | (marker ? 0x80 : 0));
+    uint16_t sequence = htons(track->sequence++);
     uint32_t network_timestamp = htonl(timestamp);
-    uint32_t ssrc = htonl(publisher->ssrc);
+    uint32_t ssrc = htonl(track->ssrc);
     memcpy(data + 6, &sequence, sizeof(sequence));
     memcpy(data + 8, &network_timestamp, sizeof(network_timestamp));
     memcpy(data + 12, &ssrc, sizeof(ssrc));
@@ -468,8 +504,8 @@ static int packet(struct bf01_rtsp_publish *publisher, const unsigned char *payl
         idle_deadline = deadline;
     int error = transfer(publisher->descriptor, data, rtp_length + 4, 1, idle_deadline);
     if (!error) {
-        publisher->packets++;
-        publisher->octets += (uint32_t)(fragment_length + length);
+        track->packets++;
+        track->octets += (uint32_t)(fragment_length + length);
     }
     return error;
 }
@@ -489,16 +525,18 @@ int bf01_rtsp_publish_set_clock(struct bf01_rtsp_publish *publisher, uint64_t pt
     return 0;
 }
 
-static uint32_t rtp_timestamp(const struct bf01_rtsp_publish *publisher, uint64_t pts)
+static uint32_t rtp_timestamp(const struct bf01_rtsp_publish *publisher, const struct rtp_track *track, uint64_t pts)
 {
     uint64_t relative = pts >= publisher->first_pts ? pts - publisher->first_pts : publisher->first_pts - pts;
-    uint32_t ticks = (uint32_t)(relative / 1000 * 90 + relative % 1000 * 90 / 1000);
-    return pts >= publisher->first_pts ? publisher->timestamp + ticks : publisher->timestamp - ticks;
+    uint32_t ticks = (uint32_t)(relative * track->rate / 1000000);
+    return pts >= publisher->first_pts ? track->timestamp + ticks : track->timestamp - ticks;
 }
 
-static int sender_report(struct bf01_rtsp_publish *publisher)
+static int sender_report(struct bf01_rtsp_publish *publisher, struct rtp_track *track)
 {
-    unsigned char report[48] = { '$', (unsigned char)publisher->rtcp_channel, 0, 44, 0x80, 200, 0, 6 };
+    if (track->last_report && publish_clock() - track->last_report < 5000)
+        return 0;
+    unsigned char report[48] = { '$', (unsigned char)track->rtcp_channel, 0, 44, 0x80, 200, 0, 6 };
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         return errno;
@@ -507,11 +545,11 @@ static int sender_report(struct bf01_rtsp_publish *publisher)
         return EINVAL;
     uint64_t elapsed_us = monotonic_us - publisher->clock_monotonic_us;
     uint64_t realtime_us = publisher->clock_realtime_us + elapsed_us;
-    uint32_t timestamp = rtp_timestamp(publisher, publisher->clock_pts + elapsed_us);
+    uint32_t timestamp = rtp_timestamp(publisher, track, publisher->clock_pts + elapsed_us);
     uint32_t fields[] = {
-        htonl(publisher->ssrc), htonl((uint32_t)(realtime_us / 1000000) + 2208988800U),
+        htonl(track->ssrc), htonl((uint32_t)(realtime_us / 1000000) + 2208988800U),
         htonl((uint32_t)(((realtime_us % 1000000) << 32) / 1000000)),
-        htonl(timestamp), htonl(publisher->packets), htonl(publisher->octets)
+        htonl(timestamp), htonl(track->packets), htonl(track->octets)
     };
     memcpy(report + 8, fields, sizeof(fields));
     report[32] = 0x81;
@@ -521,7 +559,21 @@ static int sender_report(struct bf01_rtsp_publish *publisher)
     report[40] = 1;
     report[41] = 4;
     memcpy(report + 42, "BF01", 4);
-    return transfer(publisher->descriptor, report, sizeof(report), 1, publish_clock() + 1000);
+    int error = transfer(publisher->descriptor, report, sizeof(report), 1, publish_clock() + 1000);
+    if (!error)
+        track->last_report = publish_clock();
+    return error;
+}
+
+int bf01_rtsp_publish_pcma(struct bf01_rtsp_publish *publisher,
+    const unsigned char *data, size_t length, uint64_t pts)
+{
+    if (!publisher || !publisher->audio.rate || !publisher->have_pts || pts < publisher->first_pts ||
+        !data || length != BF01_PCMA_SAMPLES)
+        return EINVAL;
+    int error = packet(publisher, &publisher->audio, data, length, NULL, 0,
+        rtp_timestamp(publisher, &publisher->audio, pts), !publisher->audio.packets, publish_clock() + 2000);
+    return error ? error : sender_report(publisher, &publisher->audio);
 }
 
 static int receive_reports(struct bf01_rtsp_publish *publisher)
@@ -557,7 +609,7 @@ static int receive_reports(struct bf01_rtsp_publish *publisher)
                 return EPROTO;
             if (publisher->report_header_length < sizeof(publisher->report_header))
                 continue;
-            if (publisher->report_header[1] != publisher->rtcp_channel)
+            if (!report_channel(publisher, publisher->report_header[1]))
                 return EPROTO;
             publisher->report_remaining = ((size_t)publisher->report_header[2] << 8) |
                 publisher->report_header[3];
@@ -590,7 +642,7 @@ int bf01_rtsp_publish_frame(struct bf01_rtsp_publish *publisher,
     }
     if (pts < publisher->first_pts)
         return EINVAL;
-    uint32_t timestamp = rtp_timestamp(publisher, pts);
+    uint32_t timestamp = rtp_timestamp(publisher, &publisher->video, pts);
     size_t prefix = 0;
     size_t offset = start_code(frame, length, 0, &prefix);
     if (offset == length)
@@ -605,7 +657,7 @@ int bf01_rtsp_publish_frame(struct bf01_rtsp_publish *publisher,
             continue;
         int error = 0;
         if (size <= 1200) {
-            error = packet(publisher, frame + begin, size, NULL, 0, timestamp, offset == length, deadline);
+            error = packet(publisher, &publisher->video, frame + begin, size, NULL, 0, timestamp, offset == length, deadline);
         } else {
             size_t header_size = publisher->codec == 264 ? 1 : 2;
             if (size <= header_size)
@@ -622,7 +674,7 @@ int bf01_rtsp_publish_frame(struct bf01_rtsp_publish *publisher,
                     fragment[1] = frame[begin + 1];
                     fragment[2] = ((frame[begin] >> 1) & 63) | (sent == header_size ? 0x80 : 0) | (last ? 0x40 : 0);
                 }
-                error = packet(publisher, frame + begin + sent, chunk, fragment, header_size + 1,
+                error = packet(publisher, &publisher->video, frame + begin + sent, chunk, fragment, header_size + 1,
                     timestamp, last && offset == length, deadline);
                 sent += chunk;
             }
@@ -633,16 +685,11 @@ int bf01_rtsp_publish_frame(struct bf01_rtsp_publish *publisher,
             return error;
         }
     }
-    if (!publisher->last_report || publish_clock() - publisher->last_report >= 5000) {
-        int error = sender_report(publisher);
-        if (error) {
-            fprintf(stderr, "[live-rtsp] phase=rtcp-send errno=%d elapsed_ms=%llu\n",
-                error, (unsigned long long)(publish_clock() - started));
-            return error;
-        }
-        publisher->last_report = publish_clock();
-    }
-    return 0;
+    int error = sender_report(publisher, &publisher->video);
+    if (error)
+        fprintf(stderr, "[live-rtsp] phase=rtcp-send errno=%d elapsed_ms=%llu\n",
+            error, (unsigned long long)(publish_clock() - started));
+    return error;
 }
 
 void bf01_rtsp_publish_close(struct bf01_rtsp_publish *publisher)

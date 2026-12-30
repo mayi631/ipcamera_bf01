@@ -15,6 +15,7 @@ struct app_microphone_state {
 
 int app_ipcam_Microphone_Apply(int enabled, struct app_microphone_state *state);
 int app_ipcam_Microphone_Status(struct app_microphone_state *state);
+int app_ipcam_Microphone_LiveEnabled(void);
 int app_ipcam_Microphone_GuardFrame(int16_t *samples, size_t count);
 
 #endif

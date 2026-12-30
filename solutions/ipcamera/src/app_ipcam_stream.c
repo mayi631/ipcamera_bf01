@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include "app_ipcam_paramparse.h"
 #include "app_ipcam_stream.h"
+#include "app_ipcam_live_audio.h"
 #include "bf01_rtsp_publish.h"
 #include "cvi_mbuf.h"
 #include "cvi_sys.h"
@@ -96,6 +97,7 @@ static int stream_session(void)
     uint64_t recovery_started = 0;
     unsigned int recovery_discarded = 0;
     const int codec = !error && encoder->enType == PT_H265 ? 265 : 264;
+    struct live_audio *audio = NULL;
     while (!error && !stopping()) {
         uint64_t now = stream_clock();
         if (stream_expiry && app_event_realtime() >= stream_expiry) {
@@ -153,10 +155,23 @@ static int stream_session(void)
             if (frame.frameParam.frameType != CVI_MEDIA_VFRAME_I ||
                 !bf01_rtsp_publish_is_idr(codec, frame.frameBuf, frame.frameParam.frameLen))
                 continue;
+            audio = app_live_audio_open(frame.frameParam.framePts, current_pts);
+            if (!audio)
+                fprintf(stderr, "[live-audio] encoder unavailable; video only\n");
             error = bf01_rtsp_publish_open(&publisher, stream_url,
                 codec, encoder->u32Width, encoder->u32Height, frame.frameBuf, frame.frameParam.frameLen,
-                frame.frameParam.framePts);
+                frame.frameParam.framePts, audio != NULL);
+            if (error == EPROTO && audio) {
+                fprintf(stderr, "[live-audio] RTSP negotiation failed; retrying video only\n");
+                app_live_audio_close(audio);
+                audio = NULL;
+                error = bf01_rtsp_publish_open(&publisher, stream_url,
+                    codec, encoder->u32Width, encoder->u32Height, frame.frameBuf, frame.frameParam.frameLen,
+                    frame.frameParam.framePts, 0);
+            }
             if (error == ENODATA && stream_clock() - progress <= 10000) {
+                app_live_audio_close(audio);
+                audio = NULL;
                 error = 0;
                 CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE);
                 continue;
@@ -196,7 +211,10 @@ static int stream_session(void)
                 stream_id, stream_channel, encoder->u32Width, encoder->u32Height, (unsigned long long)previous_pts);
         }
         pthread_mutex_unlock(&stream_mutex);
+        if (!stopping())
+            error = app_live_audio_send(audio, publisher, previous_pts);
     }
+    app_live_audio_close(audio);
     if (error)
         bf01_rtsp_publish_abort(publisher);
     else

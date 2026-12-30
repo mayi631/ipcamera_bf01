@@ -38,6 +38,17 @@ static int microphone_load(int *enabled)
     return error;
 }
 
+int app_ipcam_Microphone_LiveEnabled(void)
+{
+    int lock = microphone_lock(LOCK_SH | LOCK_NB);
+    if (lock < 0)
+        return 0;
+    int enabled = 0;
+    int error = microphone_load(&enabled);
+    close(lock);
+    return !error && enabled;
+}
+
 static int microphone_save(int enabled, int *installed)
 {
     *installed = 0;

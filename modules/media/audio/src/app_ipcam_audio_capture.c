@@ -38,6 +38,7 @@ static struct {
     pthread_t thread;
     int running;
     int recording;
+    int live;
     int error;
     unsigned int head;
     unsigned int count;
@@ -90,7 +91,8 @@ static void *capture_pcm(void *unused)
                 } else {
                     unsigned int index = (pcm.head + pcm.count) % PCM_QUEUE_FRAMES;
                     APP_AUDIO_PCM_FRAME *output = &pcm.frames[index];
-                    output->pts = origin + samples * 1000000 / config->enSamplerate;
+                    output->pts = pcm.live ? (now > duration ? now - duration : 0) :
+                        origin + samples * 1000000 / config->enSamplerate;
                     output->count = frame.u32Len;
                     memcpy(output->samples, frame.u64VirAddr[0], frame.u32Len * sizeof(int16_t));
                     pcm.count++;
@@ -196,7 +198,7 @@ int app_ipcam_Audio_CaptureUnInit(void)
     return result ? result : (disabled ? disabled : deinit);
 }
 
-int app_ipcam_Audio_CaptureBegin(void)
+static int capture_begin(int live)
 {
     pthread_mutex_lock(&pcm.mutex);
     int result = !pcm.running ? ENODEV : (pcm.recording ? EBUSY : 0);
@@ -205,10 +207,21 @@ int app_ipcam_Audio_CaptureBegin(void)
         pcm.count = 0;
         pcm.error = 0;
         pcm.generation++;
+        pcm.live = live;
         pcm.recording = 1;
     }
     pthread_mutex_unlock(&pcm.mutex);
     return result;
+}
+
+int app_ipcam_Audio_CaptureBegin(void)
+{
+    return capture_begin(0);
+}
+
+int app_ipcam_Audio_CaptureBeginLive(void)
+{
+    return capture_begin(1);
 }
 
 int app_ipcam_Audio_CaptureRead(APP_AUDIO_PCM_FRAME *frame)

@@ -36,7 +36,7 @@ rootfs 早启镜像的程序和模板位于只读 `/app`，但本文的可写参
 | `image_anti_flicker` | 相机 ISP 设置和启动恢复 | 当前相机在线时设置及读回，不在线时保留供启动恢复 |
 | `spk_vol` | DAC设置、状态查询、播放初始化后恢复 | 改音量，不主动开启功放或播放声音 |
 | `beep_switch` / `beep_volume` | 本地提示音开关和 PCM 音量 | 默认开启、100%；独立于 `mic_switch`，受总音量 `spk_vol` 限制 |
-| `mic_switch` | ADC设置、状态查询、RTOS/Linux两路PCM写AAC前的共同录音策略 | 设置和逐帧录音使用同一文件、同一把锁，关录音填等长零样本 |
+| `mic_switch` | ADC、录像和云端直播的麦克风开关 | 录像和直播共用统一配置；直播仅在明确开启时采音，关闭时丢弃缓存并发送静音 PCMA，不用重新推流；MP4 仍用 AAC |
 | `datetime_wm_switch` / `datetime_wm_format` | 首拍前启动缓存 + 现有时间戳IPC策略 | JSON与双槽缓存均保存、读回成功才接受；下次启动在小核首拍前读取；不新增直播水印 |
 | `pir_sens_level` / `pir_detect_intv` / `brand_wm_switch` | 设置预留 | 仅保存，不声称业务后端已实现 |
 | `status_led_switch` | 当前板型接收逻辑 | 保存，不声称已执行独立灯控制 |

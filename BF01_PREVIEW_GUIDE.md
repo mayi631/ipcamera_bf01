@@ -12,6 +12,16 @@
 
 三路均为 H.264、15 fps、2000 kbps。用不同报文 `id` 和相同 `streamId`、`pushUrl` 依次请求三档，核对 `[live] publishing` 的 `channel`、`size` 和接收端解码尺寸。旧小核若无对应尺寸则返回失败，不用低分辨率冒充。冷启动还需回归三帧抓拍、AI 和 1920×1440 录像，核对小核内存与丢帧日志。
 
+## 云端直播音频
+
+三档云端 RTSP 推流共用原有 `stream.start` 和 `pushUrl`。视频为 `trackID=0`，音频为 `trackID=1`，同一 TCP 连接分别 SETUP。为兼容 ZLM 转 WebRTC，直播使用 G.711 A-law（PCMA / 8 kHz / 单声道 / 64 kbps，RTP PT=8）。两轨独立发送 RTP 和 RTCP，共用首帧时钟。本地 8554 预览不加音轨，MP4 录像仍用 AAC。
+
+`mic_switch=true` 时在小核释放采音后启用 Linux MIC；关闭、配置缺失或读取失败时不上传麦克风内容，改发静音 PCMA。切换无需重进直播。采音不可用时保留视频并重试；音轨初始化或双轨协议协商失败时可退回纯视频，检查 `[live-audio]` 日志。切档、重连和停止时释放当前音频资源。提示音与采音共享音频 SDK 生命周期。
+
+直播按每帧 PCM 读出时间减去帧时长判断积压，16 kHz 采音经重采样后每 160 个采样打包一次，正常相邻包相差 20 ms，RTP 时间戳递增 160。录像仍按累计采样数计时。
+
+实机验收：在 APP 打开麦克风，核对两次 SETUP 和 `[live-audio] ... source=mic`，用说话和拍手检查声音及同步；直播中关、开麦克风，确认静音和恢复，再切换三档、退出重进、播放提示音。提示音播放期间和结束后检查 `/proc/audio_debug/cviteka_adc` 仍为 16000 Hz，且手机端持续有声。不能仅凭 ACK 或存在 AAC 轨判定有声。
+
 ## 直播唤醒优先
 
 收到有效的直播 start 后，主控取消本次启动尚未完成的开机拍录和 AI 识别，直播期间暂停媒体上传。停止直播后不补拍本次已取消的任务；下次普通唤醒仍按原有 AI 和上传策略执行。
@@ -315,7 +325,7 @@ ls -lh /mnt/sd/Venc3_idx_*.jpg
 
 ## MP4 录像收音
 
-BF01 默认启用 `CONFIG_MODULE_MEDIA_AUDIO=y`。选择 BF01 GC4683 资源配置时，程序强制使用 MIC-only 策略：启动时先将板级喇叭使能 GPIOA15 拉低，只打开 MIC 输入，不初始化 AO、对讲、SDK AENC/ADEC，拒绝播放和旧音频重置命令。其它板型仍保留原音频行为。现有 RTSP 保持视频预览，本次 AAC 音轨只用于 MP4 录像。
+BF01 默认启用 `CONFIG_MODULE_MEDIA_AUDIO=y`。下文为早期 MIC-only 录像版本的说明。本地 RTSP 仍保持视频预览；当前云端推流使用 PCMA，见上文“云端直播音频”。
 
 BF01 即使使用旧 `param_config.ini`（缺少 `capture_only`，或保留 8 kHz / G726 配置），也会在内存中固定为 16 kHz / 16 bit / 单声道、内置 ADC、每帧 1024 点，关闭旧 VQE/对讲配置，不会改写板端参数文件。ADC 音量沿用合法的 `adclvol`（0–24）；越界回退为 9，0 表示静音。源参数文件仍设置 `capture_only=1` 便于查看，但 BF01 的禁用播放策略不依赖新 INI。因此 `make ipcamera` 后使用 `sm3_zh_bf01 -s` 仅推送程序并重启，也会启用 MIC-only 录像，不再落入旧完整音频链路；无需为本修复改 SDK/BSP 或重新烧录整包。应用接管之前的启动阶段由 SDK/RTOS 控制，不属于此应用静音覆盖范围。
 
