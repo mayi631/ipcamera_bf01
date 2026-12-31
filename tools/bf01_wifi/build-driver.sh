@@ -23,7 +23,7 @@ require_driver_feature()
     local feature=$3
     if ! grep -Fq -- "$marker" "$PRIVATE_SOURCE/hal_apollo/$source_file"; then
         printf 'BF01 Wi-Fi: SDK driver is missing %s (%s).\n' "$feature" "$source_file" >&2
-        printf 'Apply the latest bf01_bsp/patches/0042-osdrv--feat-wifi-add-bidirectional-host-integration.patch to the SDK before rebuilding.\n' >&2
+        printf 'Apply bf01_bsp/patches/0042, 0045 and 0060 (osdrv) in order before rebuilding.\n' >&2
         exit 1
     fi
 }
@@ -38,6 +38,9 @@ require_driver_feature main.c 'stop startup I/O before retry cleanup' 'startup I
 require_driver_feature apollo_sdio.c 'BF01 SDIO removal: transport stopped before IRQ/thread cleanup' 'transport cancellation during removal'
 require_driver_feature apollo_sdio.c 'BF01 shutdown: removing host driver without waiting for firmware commands' 'shutdown independent of firmware replies'
 require_driver_feature apollo_sdio.c 'BF01 shutdown: transport quiesced before consumers stop' 'early transport shutdown before consumer teardown'
+require_driver_feature apollo_sdio.c 'atbm_bf01_cmd53_result(' 'runtime SDIO recovery'
+require_driver_feature atbm_ioctl.c 'bf01_session_current(' 'stale SDIO session rejection'
+require_driver_feature ../tools/wifi_ctl.c 'watch_session(' 'network watcher reconnection'
 make -C "$KERNEL" M="$PRIVATE_SOURCE" ARCH=arm CROSS_COMPILE="$CROSS" modules
 make -C "$PRIVATE_SOURCE" -f tools/Makefile CROSS_COMPILE="$CROSS" \
     WIFI_INSTALL_DIR="$PRIVATE_SOURCE/driver_install" \

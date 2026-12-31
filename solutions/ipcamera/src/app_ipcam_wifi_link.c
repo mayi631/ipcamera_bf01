@@ -1091,6 +1091,7 @@ int app_ipcam_Wifi_Service(void)
         uint64_t retry_after = 0;
         uint64_t status_after = 0;
         uint64_t transport_retry_after = 0;
+        int reconnecting = 0;
         int upload_start_error = app_upload_start();
         if (upload_start_error)
             fprintf(stderr, "[upload] worker unavailable errno=%d\n", upload_start_error);
@@ -1101,8 +1102,11 @@ int app_ipcam_Wifi_Service(void)
                     open("/dev/atbm_ioctl", O_RDWR | O_CLOEXEC);
                 if (service.sdio.descriptor < 0) {
                     service.last_error = errno;
-                    retry_after = now + 3000;
+                    retry_after = now + (reconnecting ? 200 : 3000);
                 } else {
+                    if (reconnecting)
+                        fprintf(stderr, "[wifi-link] SDIO reopened; waiting for fresh full set\n");
+                    reconnecting = 0;
                     service.last_error = 0;
                     enqueue_get(&service, "status");
                     enqueue_get(&service, "dps");
@@ -1153,7 +1157,9 @@ int app_ipcam_Wifi_Service(void)
                         app_ipcam_Storage_ReportReset();
                         service.http_pending = 0;
                         service.http_retry_after = 0;
-                        retry_after = now + 3000;
+                        transport_retry_after = 0;
+                        reconnecting = 1;
+                        retry_after = wifi_clock(CLOCK_MONOTONIC) + 200;
                     }
                 } else if (!result)
                     service.last_error = 0;
