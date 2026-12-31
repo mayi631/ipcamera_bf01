@@ -79,6 +79,17 @@ if [ -f "$ROOTFS/etc/init.d/P01syslog" ]; then
     install -m 755 "$RESOURCE/P01syslog" "$ROOTFS/etc/init.d/P01syslog"
 fi
 install -m 755 "$RESOURCE/auto.sh.example" "$DEST/auto.sh"
+AUTOMOUNT="$ROOTFS/etc/init.d/S10auto_mount"
+if [ -f "$AUTOMOUNT" ] && [ ! -L "$AUTOMOUNT" ] &&
+   grep -q '^ENV_DLFLAG=`fw_printenv dl_flag ' "$AUTOMOUNT" &&
+   [ "$(grep -c 'ENV_DLFLAG' "$AUTOMOUNT")" = 1 ] &&
+   grep -q '^[[:space:]]*ubiattach /dev/ubi_ctrl -m 10$' "$AUTOMOUNT"; then
+    sed -i '/^ENV_DLFLAG=`fw_printenv dl_flag /d
+        /^[[:space:]]*ubiattach \/dev\/ubi_ctrl -m 10$/i\
+    read -r uptime rest < /proc/uptime; echo "[app-startup] DATA pre-attach uptime=${uptime}s" >> /run/bf01-data-startup.log || :
+        /^[[:space:]]*mount -t ubifs .* \/mnt\/data$/i\
+    read -r uptime rest < /proc/uptime; echo "[app-startup] DATA pre-mount uptime=${uptime}s" >> /run/bf01-data-startup.log || :' "$AUTOMOUNT"
+fi
 ln -sfn /app/bf01-preview "$ROOTFS/usr/bin/bf01-preview"
 echo "Staged read-only application bundle under $DEST; factory boot=$BOOT_MODE"
 echo 'APP settings remain on the writable configuration partition; BF01 S09bf01 starts /app before DATA mounting.'

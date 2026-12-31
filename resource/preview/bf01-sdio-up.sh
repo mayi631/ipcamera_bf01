@@ -182,7 +182,7 @@ fi
         kill -0 "$WATCH_PID" 2>/dev/null || { log_stage 'Network watcher exited before becoming ready'; exit 1; }
         clock_cs
         [ "$NOW_CS" -lt "$DEADLINE_CS" ] || { log_stage 'Network watcher did not become ready'; exit 1; }
-        sleep 0.1
+        sleep 0.02
     done
     kill -0 "$WATCH_PID" 2>/dev/null || { log_stage 'Network watcher exited after readiness'; exit 1; }
     log_stage "Network watcher active: $WATCH_PID; IP synchronization continues in background"

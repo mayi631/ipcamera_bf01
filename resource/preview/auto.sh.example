@@ -46,7 +46,11 @@ shutdown_camera()
 trap shutdown_camera TERM INT
 data_ready()
 {
-    awk '$2 == "/mnt/data" && $4 ~ /(^|,)rw(,|$)/ { found = 1 } END { exit !found }' /proc/mounts
+    while read -r DEVICE MOUNTPOINT FSTYPE OPTIONS REST; do
+        [ "$MOUNTPOINT" = /mnt/data ] || continue
+        case ",$OPTIONS," in *,rw,*) return 0 ;; esac
+    done < /proc/mounts
+    return 1
 }
 
 if [ -x "$BASE/bf01-wifi" ]; then
@@ -59,8 +63,10 @@ if [ -x "$BASE/bf01-wifi" ]; then
             fi
             while ! data_ready; do
                 [ ! -f /run/bf01-preview/supervisor.stop ] && [ ! -e /run/bf01-poweroff/requested ] || exit 0
-                sleep 0.05
+                sleep 0.02
             done
+            read -r DATA_UPTIME REST < /proc/uptime
+            echo "[app-startup uptime=${DATA_UPTIME}s] DATA writable"
             if [ -f "$CFG/mode" ]; then
                 read -r MODE < "$CFG/mode" || exit 1
             fi
@@ -88,6 +94,12 @@ while [ ! -f /run/bf01-preview/supervisor.stop ] && [ ! -e /run/bf01-poweroff/re
         "$BASE/ipcamera" --live-camera -i "$BASE/param_config.ini" 6>&- >>/run/bf01-preview/service.log 2>&1 &
     else
         touch /run/bf01-preview/boot-camera-started
+        SECTORS=unknown
+        if [ -r /sys/block/ubiblock0_0/stat ]; then
+            read -r READS MERGED SECTORS REST < /sys/block/ubiblock0_0/stat || SECTORS=unknown
+        fi
+        read -r EXEC_UPTIME REST < /proc/uptime
+        echo "[app-startup uptime=${EXEC_UPTIME}s] camera launch rootfs_read_sectors=$SECTORS"
         "$BASE/ipcamera" -i "$BASE/param_config.ini" 6>&- >>/run/bf01-preview/service.log 2>&1 &
     fi
     CAMERA_PID=$!

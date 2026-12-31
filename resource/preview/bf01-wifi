@@ -98,7 +98,7 @@ case "${1:-status}" in
             kill -0 "$CHILD" 2>/dev/null || exit 1
             clock_cs
             [ "$NOW_CS" -lt "$DEADLINE_CS" ] || exit 1
-            sleep 0.1
+            sleep 0.02
         done
         log_stage "Production Wi-Fi service started: $SERVICE_PID"
         start_clock

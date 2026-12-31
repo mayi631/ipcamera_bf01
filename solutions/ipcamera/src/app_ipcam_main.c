@@ -8,6 +8,7 @@
 #include <time.h>
 #include <poll.h>
 #include <sys/signalfd.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include "app_ipcam_paramparse.h"
 #include "cvi_mbuf.h"
@@ -310,6 +311,30 @@ static int beep_command(int argc, char *argv[])
     return error ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
+static void startup_stage(const char *stage)
+{
+    struct timespec now;
+    if (!clock_gettime(CLOCK_MONOTONIC, &now))
+        fprintf(stderr, "[app-startup] %s uptime_ms=%llu\n", stage,
+            (unsigned long long)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+static void startup_load_stats(void)
+{
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage))
+        return;
+    unsigned long long sectors = 0;
+    FILE *stats = fopen("/sys/block/ubiblock0_0/stat", "r");
+    int valid = stats && fscanf(stats, "%*u %*u %llu", &sectors) == 1;
+    if (stats)
+        fclose(stats);
+    fprintf(stderr, "[app-startup] entry user_us=%ld sys_us=%ld major_faults=%ld minor_faults=%ld rootfs_read_sectors=%lld\n",
+        (long)usage.ru_utime.tv_sec * 1000000 + (long)usage.ru_utime.tv_usec,
+        (long)usage.ru_stime.tv_sec * 1000000 + (long)usage.ru_stime.tv_usec,
+        usage.ru_majflt, usage.ru_minflt, valid ? (long long)sectors : -1LL);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc >= 2 && !strcmp(argv[1], "--beep"))
@@ -367,6 +392,8 @@ int main(int argc, char *argv[])
         return app_settings_show() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     if (argc == 2 && !strcmp(argv[1], "--settings-sync-boot"))
         return app_settings_sync_boot() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    startup_stage("camera entry");
+    startup_load_stats();
     fprintf(stderr, "[app-startup] firmware_version=%s\n", BF01_FIRMWARE_VERSION);
     int rootfs_boot = getenv("BF01_ROOTFS_BOOT") && !strcmp(getenv("BF01_ROOTFS_BOOT"), "1");
     if (!rootfs_boot)
@@ -398,19 +425,19 @@ int main(int argc, char *argv[])
     APP_CHK_RET(app_ipcam_BootCapture_Init(), "init early RTOS capture receiver");
     APP_CHK_RET(app_ipcam_BootVideo_Init(), "init early RTOS video receiver");
     if (rootfs_boot) {
-        struct timespec ready;
-        if (!clock_gettime(CLOCK_MONOTONIC, &ready))
-            fprintf(stderr, "[app-startup] early IPC ready uptime_ms=%llu; loading persistent policy next\n",
-                (unsigned long long)ready.tv_sec * 1000 + ready.tv_nsec / 1000000);
+        startup_stage("early IPC ready");
         APP_CHK_RET(app_settings_init(), "load persistent APP settings after early IPC startup");
     }
+    startup_stage("persistent policy ready");
     APP_CHK_RET(app_ipcam_Capture_LoadAiEnabled(&boot_ai_enabled), "load boot AI switch");
     fprintf(stderr, "[boot-ai] recognition=%s\n", boot_ai_enabled ? "enabled" : "disabled");
     if (!live_only) {
         app_ipcam_BootTimestampPoll();
+        startup_stage("timestamp poll complete");
         int gate_result = 0;
         if (!app_event_boot_cancelled())
             gate_result = boot_ai_enabled ? app_ipcam_BootAi_Run() : app_ipcam_BootAi_Bypass();
+        startup_stage("boot gate returned");
         if (app_event_boot_cancelled()) {
             discard_boot_media_for_live();
         } else if (gate_result) {
@@ -433,6 +460,7 @@ int main(int argc, char *argv[])
         APP_CHK_RET(app_settings_init(), "load persistent APP settings");
 #endif
 
+    startup_stage("camera preparation");
     APP_CHK_RET(app_ipcam_Preview_Prepare(), "prepare integrated camera network");
 
     /* load each moudles parameter from param_config.ini */
@@ -457,6 +485,7 @@ int main(int argc, char *argv[])
 
     /* start video encode */
     APP_CHK_RET(app_ipcam_Venc_Start(APP_VENC_ALL), "start video processing");
+    startup_stage("encoder started");
 
     APP_CHK_RET(app_ipcam_Storage_Start(), "start SD storage monitor");
     if (!live_only && boot_capture_allowed) {
@@ -472,6 +501,8 @@ int main(int argc, char *argv[])
     int wifiCameraError = app_ipcam_WifiCamera_Start();
     if (wifiCameraError)
         fprintf(stderr, "[wifi-camera] control unavailable error=%d; camera continues\n", wifiCameraError);
+    else
+        startup_stage("camera control ready");
 
     int previewStarted = app_ipcam_Preview_Start() == CVI_SUCCESS;
     if (!previewStarted)
