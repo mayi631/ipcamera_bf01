@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "app_ipcam_wifi_link.h"
 #include "app_ipcam_wifi_camera.h"
+#include "app_ipcam_playback.h"
 #include "app_ipcam_speaker.h"
 #include "app_ipcam_microphone.h"
 #include "app_ipcam_storage.h"
@@ -439,12 +440,23 @@ static int storage_report(cJSON **value, int reporting)
     return 0;
 }
 
-static int wifi_beep(void *context, const char *action, unsigned int sound_id, cJSON **status)
+static int camera_process_running(void);
+
+static int wifi_beep(void *context, const char *action, unsigned int sound_id, int volume, cJSON **status)
 {
     (void)context;
+    if (!strcmp(action, "play") && wifi_clock(CLOCK_MONOTONIC) < 30000 &&
+        access("/run/bf01-preview/camera-loop.ready", F_OK) && errno == ENOENT &&
+        !access("/run/bf01-preview/boot-camera-started", F_OK) && camera_process_running()) {
+        int check = app_ipcam_Beep_Preflight(sound_id, volume);
+        if (!check)
+            return EINPROGRESS;
+        return check == EACCES || check == EINVAL || check == ENOENT || check == ENOTSUP ? 1 : 2;
+    }
     cJSON *request = cJSON_CreateObject();
     if (!request || !cJSON_AddStringToObject(request, "operation", "beep") ||
         !cJSON_AddStringToObject(request, "action", action) ||
+        (volume >= 0 && !cJSON_AddNumberToObject(request, "vol", volume)) ||
         (sound_id && !cJSON_AddNumberToObject(request, "value", sound_id))) {
         cJSON_Delete(request);
         return 2;
@@ -527,7 +539,7 @@ static int wifi_snapshot(void *context, const char *name, cJSON **value)
     return !error && *value ? 0 : 2;
 }
 
-static int live_camera_start(struct wifi_service *service)
+static int camera_process_running(void)
 {
     FILE *camera_pid = fopen("/run/bf01-preview/ipcamera.pid", "r");
     long owner = 0;
@@ -541,9 +553,16 @@ static int live_camera_start(struct wifi_service *service)
             ssize_t executable_length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
             if (target_length > 0 && target_length == executable_length &&
                 !memcmp(target, executable, (size_t)target_length))
-                return EINPROGRESS;
+                return 1;
         }
     }
+    return 0;
+}
+
+static int live_camera_start(struct wifi_service *service)
+{
+    if (camera_process_running())
+        return EINPROGRESS;
     int owner_lock = open("/run/bf01-preview/ipcm.lock", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (owner_lock >= 0) {
         int locked = flock(owner_lock, LOCK_EX | LOCK_NB);

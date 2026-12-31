@@ -168,6 +168,19 @@ int app_ipcam_Speaker_Apply(unsigned int percent, struct app_speaker_state *stat
     return error;
 }
 
+int app_ipcam_Speaker_Temporary(unsigned int percent)
+{
+    if (percent > 100)
+        return EINVAL;
+    int lock = speaker_lock();
+    if (lock < 0)
+        return errno;
+    struct app_speaker_state state = {0};
+    int error = speaker_apply_locked(percent, &state, 0);
+    close(lock);
+    return error;
+}
+
 int app_ipcam_Speaker_Restore(void)
 {
     unsigned int percent = 0;

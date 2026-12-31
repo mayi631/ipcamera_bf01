@@ -48,6 +48,7 @@ static struct {
     int error;
     unsigned int beep_id;
     int beep_volume;
+    int master_override;
     int waiting;
 } playback = {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
@@ -227,7 +228,7 @@ static int close_output(int *ao_enabled, int *channel_enabled)
     return restore ? app_ipcam_Speaker_Restore() : 0;
 }
 
-static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
+static int play_file(int descriptor, int *ao_enabled, int *channel_enabled, int master_override)
 {
     int result = AVERROR(ENOMEM);
     struct pcm_output output = {0};
@@ -326,7 +327,8 @@ static int play_file(int descriptor, int *ao_enabled, int *channel_enabled)
         result = AVERROR(EIO);
         if (CVI_AO_SetMute(0, CVI_FALSE, NULL) != CVI_SUCCESS)
             goto done;
-        int volume_error = app_ipcam_Speaker_Restore();
+        int volume_error = master_override < 0 ? app_ipcam_Speaker_Restore() :
+            app_ipcam_Speaker_Temporary(master_override);
         if (volume_error) {
             result = AVERROR(volume_error);
             goto done;
@@ -465,11 +467,12 @@ static void *playback_worker(void *unused)
             break;
         int descriptor = playback.pending_fd;
         unsigned int beep_id = playback.beep_id;
+        int master_override = playback.master_override;
         playback.pending_fd = -1;
         pthread_mutex_unlock(&playback.mutex);
         int result = prepare_output(&initialized, beep_id);
         if (!result)
-            result = play_file(descriptor, &ao_enabled, &channel_enabled);
+            result = play_file(descriptor, &ao_enabled, &channel_enabled, master_override);
         close(descriptor);
         if (result < 0 || beep_id) {
             int restore_error = close_output(&ao_enabled, &channel_enabled);
@@ -536,7 +539,7 @@ void app_ipcam_Playback_Stop(void)
     app_ipcam_Audio_SpeakerDisable();
 }
 
-static int queue_audio(const char *path, unsigned int beep_id, int volume)
+static int queue_audio(const char *path, unsigned int beep_id, int volume, int master_override)
 {
     int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (descriptor < 0)
@@ -554,6 +557,7 @@ static int queue_audio(const char *path, unsigned int beep_id, int volume)
         playback.pending_fd = descriptor;
         playback.beep_id = beep_id;
         playback.beep_volume = volume;
+        playback.master_override = master_override;
 #ifdef BF01_BOOT_CAPTURE
         playback.waiting = !app_ipcam_BootVideo_AudioReleased();
 #endif
@@ -579,23 +583,47 @@ int app_ipcam_Playback_Play(const char *filename)
         return filename ? -errno : -EINVAL;
     if (strncmp(path, "/mnt/data/", 10) && strncmp(path, "/mnt/sd/", 8))
         return -EACCES;
-    return queue_audio(path, 0, 100);
+    return queue_audio(path, 0, 100, -1);
 #endif
+}
+
+static int beep_prepare(unsigned int id, int master_override, char path[32], struct beep_settings *config)
+{
+    if (id < 1 || id > APP_BEEP_MAX_ID)
+        return EINVAL;
+    int error = beep_load(config);
+    if (error)
+        return error == ENOENT ? EAGAIN : error;
+    if (!config->enabled || !config->volume || !config->master || !master_override)
+        return EACCES;
+    snprintf(path, 32, "/app/beep/%02u.mp3", id);
+    return 0;
+}
+
+int app_ipcam_Beep_Preflight(unsigned int id, int master_override)
+{
+    struct beep_settings config;
+    char path[32];
+    int error = beep_prepare(id, master_override, path, &config);
+    if (error)
+        return error;
+    struct stat status;
+    if (lstat(path, &status) || access(path, R_OK))
+        return errno;
+    return S_ISREG(status.st_mode) && status.st_size > 0 ? 0 : EINVAL;
+}
+
+static int beep_play(unsigned int id, int master_override)
+{
+    struct beep_settings config;
+    char path[32];
+    int error = beep_prepare(id, master_override, path, &config);
+    return error ? error : -queue_audio(path, id, config.volume, master_override);
 }
 
 int app_ipcam_Beep_Play(unsigned int id)
 {
-    if (id < 1 || id > APP_BEEP_MAX_ID)
-        return EINVAL;
-    struct beep_settings config;
-    int error = beep_load(&config);
-    if (error)
-        return error;
-    if (!config.enabled || !config.volume || !config.master)
-        return EACCES;
-    char path[32];
-    snprintf(path, sizeof(path), "/app/beep/%02u.mp3", id);
-    return -queue_audio(path, id, config.volume);
+    return beep_play(id, -1);
 }
 
 int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
@@ -611,7 +639,11 @@ int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
     if (!strcmp(name, "play")) {
         if (!cJSON_IsNumber(value) || value->valuedouble != value->valueint)
             return EINVAL;
-        error = app_ipcam_Beep_Play(value->valueint);
+        const cJSON *master = cJSON_GetObjectItemCaseSensitive(request, "vol");
+        if (master && (!cJSON_IsNumber(master) || master->valuedouble != master->valueint ||
+            master->valueint < 0 || master->valueint > 100))
+            return EINVAL;
+        error = beep_play(value->valueint, master ? master->valueint : -1);
     } else if (volume || !strcmp(name, "on") || !strcmp(name, "off")) {
         if (volume && (!cJSON_IsNumber(value) || value->valuedouble != value->valueint ||
             value->valueint < 0 || value->valueint > 100))
@@ -721,6 +753,7 @@ void app_ipcam_Playback_Control(const char *query, char *response, unsigned int 
 
 int app_ipcam_Playback_Start(void) { return 0; }
 int app_ipcam_Beep_Play(unsigned int id) { (void)id; return ENOTSUP; }
+int app_ipcam_Beep_Preflight(unsigned int id, int volume) { (void)id; (void)volume; return ENOTSUP; }
 int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
 {
     (void)request;

@@ -11,6 +11,7 @@
 #define WIFI_QUEUE 8U
 #define WIFI_CACHE 8U
 #define WIFI_RETRY_MS 3000U
+#define PLAY_START_WAIT_MS 12000U
 
 struct wifi_cache {
     unsigned int id;
@@ -38,6 +39,13 @@ struct bf_wifi_link {
     cJSON *queue[WIFI_QUEUE];
     struct wifi_cache cache[WIFI_CACHE];
     struct wifi_parts parts;
+    const char *play_name;
+    const char *play_state;
+    unsigned int play_pending_sound;
+    int play_volume;
+    unsigned int play_report_id;
+    uint64_t play_poll_after;
+    uint64_t play_status_deadline;
     cJSON *stream_pending;
     char stream_body[BF_WIFI_RECEIVE_MAX + 1];
     uint64_t stream_deadline;
@@ -196,6 +204,7 @@ static void clear_outgoing(struct bf_wifi_link *link)
     link->pending[0] = '\0';
     link->full_report_id = 0;
     link->storage_report_id = 0;
+    link->play_report_id = 0;
     cJSON_Delete(link->busy_http);
     link->busy_http = NULL;
 }
@@ -206,6 +215,9 @@ void bf_wifi_reset(struct bf_wifi_link *link)
         return;
     clear_parts(link);
     clear_outgoing(link);
+    link->play_name = NULL;
+    link->play_state = NULL;
+    link->play_pending_sound = 0;
     cJSON_Delete(link->stream_pending);
     link->stream_pending = NULL;
     link->stream_body[0] = '\0';
@@ -420,6 +432,18 @@ static int receive_part(struct bf_wifi_link *link, const cJSON *request, uint64_
     return 0;
 }
 
+static int stop_play(struct bf_wifi_link *link)
+{
+    if (link->play_pending_sound) {
+        fprintf(stderr, "[wifi-link] play canceled before startup name=%s\n", link->play_name);
+        link->play_pending_sound = 0;
+        link->play_state = "idle";
+        link->play_poll_after = 0;
+        return 0;
+    }
+    return link->ops.beep ? result(link->ops.beep(link->context, "stop", 0, -1, NULL)) : 2;
+}
+
 static int handle_beep(struct bf_wifi_link *link, const cJSON *request, cJSON *ack)
 {
     const cJSON *action = item(request, "action");
@@ -428,14 +452,18 @@ static int handle_beep(struct bf_wifi_link *link, const cJSON *request, cJSON *a
     if (equals(action, "play")) {
         if (!integer(sound, 1, APP_BEEP_MAX_ID))
             return 1;
+        if (link->play_name)
+            return 2;
     } else if ((!query && !equals(action, "stop")) || sound) {
         return 1;
     }
+    if (equals(action, "stop"))
+        return stop_play(link);
     if (!link->ops.beep)
         return 2;
     cJSON *status = NULL;
     int accepted = result(link->ops.beep(link->context, action->valuestring, sound ? sound->valueint : 0,
-        query ? &status : NULL));
+        -1, query ? &status : NULL));
     if (!accepted && query) {
         if (cJSON_IsObject(status) && cJSON_AddItemToObject(ack, "beep", status))
             return 0;
@@ -443,6 +471,87 @@ static int handle_beep(struct bf_wifi_link *link, const cJSON *request, cJSON *a
     }
     cJSON_Delete(status);
     return accepted;
+}
+
+static int handle_play(struct bf_wifi_link *link, const cJSON *request, uint64_t now)
+{
+    static const struct { const char *name; unsigned int id; } sounds[] = {
+        {"wait_prov", 1}, {"wifi_connecting", 2}, {"pair_ok", 3}, {"pair_fail", 4},
+        {"reset_ok", 5}, {"low_battery", 6}, {"battery_low", 6}, {"manual_drive", 7}
+    };
+    const cJSON *action = item(request, "action");
+    const cJSON *name = item(request, "name");
+    const cJSON *volume = item(request, "vol");
+    if (equals(action, "stop"))
+        return stop_play(link);
+    if (!equals(action, "start") || (volume && !integer(volume, 0, 100)))
+        return 1;
+    for (size_t index = 0; index < sizeof(sounds) / sizeof(sounds[0]); index++) {
+        if (!equals(name, sounds[index].name))
+            continue;
+        if (!link->ops.beep || link->play_name)
+            return 2;
+        int level = volume ? volume->valueint : -1;
+        int accepted = link->ops.beep(link->context, "play", sounds[index].id, level, NULL);
+        if (accepted && accepted != EINPROGRESS)
+            return result(accepted);
+        link->play_name = sounds[index].name;
+        link->play_poll_after = now + 100;
+        link->play_status_deadline = now + 5000;
+        if (accepted == EINPROGRESS) {
+            link->play_pending_sound = sounds[index].id;
+            link->play_volume = level;
+            link->play_status_deadline = now + PLAY_START_WAIT_MS;
+            fprintf(stderr, "[wifi-link] play queued for camera name=%s id=%u vol=%d\n",
+                link->play_name, link->peer_id, level);
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static void poll_play(struct bf_wifi_link *link, uint64_t now)
+{
+    if (!link->play_name || link->play_report_id || now < link->play_poll_after)
+        return;
+    link->play_poll_after = now + 100;
+    if (link->play_pending_sound) {
+        int accepted = now >= link->play_status_deadline ? ETIMEDOUT :
+            link->ops.beep(link->context, "play", link->play_pending_sound, link->play_volume, NULL);
+        if (accepted == EINPROGRESS)
+            return;
+        link->play_pending_sound = 0;
+        fprintf(stderr, "[wifi-link] play dispatch name=%s wait_ms=%llu result=%d\n",
+            link->play_name, (unsigned long long)(now - (link->play_status_deadline - PLAY_START_WAIT_MS)), accepted);
+        if (!accepted) {
+            link->play_status_deadline = now + 5000;
+            return;
+        }
+        link->play_state = "fail";
+    }
+    if (!link->play_state) {
+        cJSON *status = NULL;
+        int error = link->ops.beep(link->context, "status", 0, -1, &status);
+        const cJSON *busy = item(status, "busy");
+        const cJSON *failure = item(status, "error");
+        if (!error && cJSON_IsBool(busy) && cJSON_IsNumber(failure)) {
+            link->play_status_deadline = now + 5000;
+            if (cJSON_IsFalse(busy))
+                link->play_state = failure->valueint ? "fail" : "idle";
+        } else if (now >= link->play_status_deadline)
+            link->play_state = "fail";
+        cJSON_Delete(status);
+    }
+    if (!link->play_state)
+        return;
+    cJSON *report = cJSON_CreateObject();
+    unsigned int identifier = link->next_id;
+    if (report && cJSON_AddStringToObject(report, "cmd", "play") &&
+        cJSON_AddStringToObject(report, "action", "state") &&
+        cJSON_AddStringToObject(report, "name", link->play_name) &&
+        cJSON_AddStringToObject(report, "state", link->play_state) && !bf_wifi_enqueue(link, report))
+        link->play_report_id = identifier;
+    cJSON_Delete(report);
 }
 
 static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64_t now)
@@ -531,6 +640,8 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
             }
         } else if (equals(command, "bird_result") && link->ops.bird_result) {
             accepted = result(link->ops.bird_result(request));
+        } else if (equals(command, "play")) {
+            accepted = handle_play(link, request, monotonic);
         } else if (equals(command, "beep")) {
             accepted = handle_beep(link, request, ack);
         } else if (equals(command, "stream")) {
@@ -624,7 +735,7 @@ int bf_wifi_enqueue(struct bf_wifi_link *link, const cJSON *request)
         return EINVAL;
     const cJSON *command = item(request, "cmd");
     if (!equals(command, "get") && !equals(command, "report") && !equals(command, "file") &&
-        !(equals(command, "stream") && equals(item(request, "action"), "state")))
+        !((equals(command, "stream") || equals(command, "play")) && equals(item(request, "action"), "state")))
         return EINVAL;
     if (link->count == WIFI_QUEUE || link->next_id > INT_MAX)
         return ENOBUFS;
@@ -779,6 +890,13 @@ static void changed_report(struct bf_wifi_link *link, uint64_t monotonic)
 
 static void report_completed(struct bf_wifi_link *link, const cJSON *request, int accepted)
 {
+    if (link->play_report_id && item(request, "id")->valueint == (int)link->play_report_id) {
+        fprintf(stderr, "[wifi-link] play name=%s state=%s id=%u result=%d\n",
+            link->play_name, link->play_state, link->play_report_id, accepted);
+        link->play_name = NULL;
+        link->play_state = NULL;
+        link->play_report_id = 0;
+    }
     if (!equals(item(request, "cmd"), "report"))
         return;
     unsigned int identifier = item(request, "id")->valueint;
@@ -910,9 +1028,10 @@ int bf_wifi_step(struct bf_wifi_link *link, uint64_t monotonic, uint64_t realtim
         return error;
     if (link->parts.count)
         return 0;
+    poll_play(link, monotonic);
     if (link->report_needed && monotonic >= link->storage_report_after) {
         error = queue_report(link);
-        if (error)
+        if (error && !link->count)
             return error;
     }
     changed_report(link, monotonic);

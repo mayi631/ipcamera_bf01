@@ -4,7 +4,7 @@
 > Wi-Fi：ATBM6461  
 > 云端属性以《昆仑物联网平台设备对接方案》3.4、4.4、第 5 章为准。键名与当前固件词表一致。  
 > 本文只定义主控和 Wi-Fi 之间的报文。一条报文是 JSON，不带换行。
-> Wi-Fi 发给主控的 `set`、`http`、`stream`、`beep` 走 SDIO 指示 `0x083B`，载荷就是这条 JSON 加结尾 0。主控用 `0x003B` 的 `trans` 回 `ack`，`id` 与该条相同。
+> Wi-Fi 发给主控的 `set`、`http`、`stream`、`play`、`beep` 走 SDIO 指示 `0x083B`，载荷就是这条 JSON 加结尾 0。主控用 `0x003B` 的 `trans` 回 `ack`，`id` 与该条相同。
 > 主控发给 Wi-Fi 的 `get`、`report`、`file`、`stream state` 仍走 Direct Buffer `0x003B`。同一次交换只带回这条请求自己的应答，空串不再取出 Wi-Fi 待发的下一条。
 
 板内链路不加密。加密只存在于 Wi-Fi 和云端之间，以及主控按第 6 节去访问云端 HTTP 时。一条报文是一个 UTF-8 JSON，本身不含换行。布尔只用 `true` / `false`。未知键丢掉，其它键照常执行。日志不打印 token、密钥、推流地址。
@@ -51,7 +51,7 @@
 - 改设置、改只读状态：确认表示已经生效。
 - `memory_format`、直播开始：确认表示已经开始。做完再用 `report` 或 `stream` 的 `state` 送结果。
 - 文件上传：确认表示进度已记下。成败在 `file` 指令的 `result` 里。
-- `beep` 例外：`play` 确认表示已提交播放任务，不另发结束事件。用 `beep status` 查询是否结束。
+- `play start` 确认表示已提交播放任务，结束后主控用独立 ID 发 `play state`，模组必须确认。旧版 `beep play` 不另发结束事件，用 `beep status` 查询。
 
 ---
 
@@ -66,6 +66,7 @@
 | `file` | 主控 → Wi-Fi | 通知一次抓拍或日志上传的进度和结果 |
 | `stream` | Wi-Fi → 主控为开始和停止；主控 → Wi-Fi 为中途状态 | 直播 |
 | `beep` | Wi-Fi → 主控 | 提示音播放、停止和查询，详见[提示音播放对接](提示音播放对接.md) |
+| `play` | 双向 | 模组下发 `start` / `stop`，主控另报 `state`，详见[提示音播放对接](提示音播放对接.md) |
 | `ack` | 回给发送方 | 上一条指令的确认 |
 
 `get` 的确认就是回复，不再另发一条：

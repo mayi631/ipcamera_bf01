@@ -15,5 +15,6 @@ struct app_speaker_state {
 int app_ipcam_Speaker_Status(struct app_speaker_state *state);
 int app_ipcam_Speaker_Apply(unsigned int percent, struct app_speaker_state *state);
 int app_ipcam_Speaker_Restore(void);
+int app_ipcam_Speaker_Temporary(unsigned int percent);
 
 #endif
