@@ -11,6 +11,7 @@
 #endif
 #define APP_BURST_IMAGES 3
 #define APP_UPLOAD_WAKE "/run/ipcamera-ai/upload-pending"
+#define APP_SLEEP_GUARD_MS 3000U
 
 struct app_event_policy {
     int ai_enabled;

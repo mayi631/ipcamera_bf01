@@ -674,6 +674,14 @@ int app_ipcam_Beep_Play(unsigned int id)
     return beep_play(id, -1, 0);
 }
 
+int app_ipcam_Playback_Busy(void)
+{
+    pthread_mutex_lock(&playback.mutex);
+    int busy = playback.busy;
+    pthread_mutex_unlock(&playback.mutex);
+    return busy;
+}
+
 int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
 {
     const cJSON *action = cJSON_GetObjectItemCaseSensitive(request, "action");
@@ -812,6 +820,7 @@ int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply)
 void app_ipcam_Playback_Stop(void) {}
 int app_ipcam_Playback_Play(const char *filename) { (void)filename; return -ENOTSUP; }
 void app_ipcam_Playback_Cancel(void) {}
+int app_ipcam_Playback_Busy(void) { return 0; }
 void app_ipcam_Playback_Control(const char *query, char *response, unsigned int size)
 {
     (void)query;

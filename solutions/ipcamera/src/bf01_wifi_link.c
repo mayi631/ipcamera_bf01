@@ -69,6 +69,7 @@ struct bf_wifi_link {
     char pending[BF_WIFI_SEND_MAX + 1];
     int ack_result;
     int ack_full;
+    int sleep_granted;
     int full_applied;
     int report_needed;
     int report_ready;
@@ -237,6 +238,7 @@ void bf_wifi_reset(struct bf_wifi_link *link)
     link->highest_peer_id = 0;
     link->peer[0] = '\0';
     link->ack[0] = '\0';
+    link->sleep_granted = 0;
     link->full_applied = 0;
     link->report_needed = 0;
     link->report_ready = 0;
@@ -611,8 +613,13 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
     }
     if (id && id == link->stream_retry_id && strcmp(link->stream_body, link->peer))
         stream_conflict = 1;
+    int sleep_retry = 0;
     for (unsigned int index = 0; id && index < WIFI_CACHE; index++) {
         if (link->cache[index].id == id && !strcmp(link->cache[index].body, link->peer)) {
+            if (equals(item(request, "cmd"), "sleep")) {
+                sleep_retry = id == link->highest_peer_id;
+                break;
+            }
             strcpy(link->ack, link->cache[index].ack);
             link->ack_result = 1;
             link->ack_full = 0;
@@ -631,11 +638,20 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
     link->ack_full = 0;
     if (id && cJSON_IsObject(request) && unique(request)) {
         int stream_retry = id == link->stream_retry_id && !strcmp(link->stream_body, link->peer);
-        int reused = id <= link->highest_peer_id && !stream_retry;
+        int reused = id <= link->highest_peer_id && !stream_retry && !sleep_retry;
         const cJSON *command = item(request, "cmd");
         if (reused || stream_conflict)
             accepted = 1;
-        else if (equals(command, "set")) {
+        else if (equals(command, "sleep")) {
+            if (link->stream_pending || link->parts.count || link->play_name)
+                accepted = 2;
+            else if (link->ops.sleep_check)
+                accepted = result(link->ops.sleep_check(link->context));
+            link->sleep_granted = !accepted;
+            fprintf(stderr, "[wifi-link] sleep id=%u result=%d stream_pending=%d parts=%u play=%s\n",
+                id, accepted, link->stream_pending != NULL, link->parts.count,
+                link->play_name ? link->play_name : "none");
+        } else if (equals(command, "set")) {
             accepted = apply_set(link, request, &link->ack_full);
             if (accepted)
                 link->ack_full = 0;
@@ -796,8 +812,14 @@ static int send_ack(struct bf_wifi_link *link)
 {
     char response[BF_WIFI_RECEIVE_MAX + 1] = {0};
     int error = link->ops.exchange(link->context, link->ack, response, sizeof(response));
-    if (error || *response)
+    if (error || *response) {
+        if (link->sleep_granted) {
+            link->sleep_granted = 0;
+            link->ack[0] = '\0';
+        }
         return error ? error : EPROTO;
+    }
+    link->sleep_granted = 0;
     if (link->ack_result != 2) {
         if (link->peer_id == link->stream_retry_id) {
             link->stream_retry_id = 0;

@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "app_ipcam_wifi_camera.h"
+#include "app_ipcam_capture.h"
 #include "app_ipcam_playback.h"
 #include "app_ipcam_stream.h"
 #include "app_ipcam_vi.h"
@@ -206,6 +207,20 @@ void app_ipcam_WifiCamera_Poll(void)
             cJSON_AddNumberToObject(reply, "datetime_policy_errno", app_ipcam_BootTimestampApplyPolicy());
 #endif
             error = 0;
+        } else if (!strcmp(operation->valuestring, "sleep-check")) {
+            app_ipcam_Stream_Status(reply);
+            const cJSON *stream = cJSON_GetObjectItemCaseSensitive(reply, "stream");
+            const char *state = app_event_text(stream, "state");
+            const char *busy = NULL;
+            if (strcmp(state, "idle") && strcmp(state, "fail"))
+                busy = "stream";
+            else if (app_ipcam_Playback_Busy())
+                busy = "playback";
+            else if (app_ipcam_Capture_PrepareSleep())
+                busy = "capture";
+            if (busy)
+                cJSON_AddStringToObject(reply, "busy", busy);
+            error = busy ? EBUSY : 0;
         } else if (!strcmp(operation->valuestring, "beep"))
             error = app_ipcam_Beep_Control(request, reply);
         else if (!strcmp(operation->valuestring, "apply") && cJSON_IsString(setting))

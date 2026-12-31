@@ -487,6 +487,40 @@ static int wifi_beep(void *context, const char *action, unsigned int sound_id, i
     return accepted;
 }
 
+static int wifi_sleep_check(void *context)
+{
+    struct wifi_service *service = context;
+    if (service->live_pending || wifi_stopping) {
+        fprintf(stderr, "[wifi-link] sleep deferred: live command pending or service stopping\n");
+        return 2;
+    }
+    int storage = -1;
+    int error = app_ipcam_Storage_Lock(&storage);
+    if (error) {
+        fprintf(stderr, "[wifi-link] sleep deferred: format/storage errno=%d\n", error);
+        return 2;
+    }
+    close(storage);
+    cJSON *request = cJSON_CreateObject();
+    cJSON *reply = NULL;
+    if (!request || !cJSON_AddStringToObject(request, "operation", "sleep-check")) {
+        cJSON_Delete(request);
+        return 2;
+    }
+    error = app_ipcam_WifiCamera_RequestTimed(request, &reply, 500);
+    cJSON_Delete(request);
+    if (error)
+        fprintf(stderr, "[wifi-link] sleep deferred: camera errno=%d busy=%s\n", error, app_event_text(reply, "busy"));
+    cJSON_Delete(reply);
+    if (error)
+        return 2;
+    if (app_upload_prepare_sleep()) {
+        fprintf(stderr, "[wifi-link] sleep deferred: upload active or pending\n");
+        return 2;
+    }
+    return 0;
+}
+
 static int wifi_snapshot(void *context, const char *name, cJSON **value)
 {
     (void)context;
@@ -1073,7 +1107,7 @@ int app_ipcam_Wifi_Service(void)
     }
     struct bf_wifi_ops operations = { .receive = wifi_receive, .exchange = wifi_exchange,
         .apply = wifi_apply, .snapshot = wifi_snapshot, .stream = wifi_stream, .completed = wifi_completed,
-        .beep = wifi_beep, .bird_result = app_event_bird_result };
+        .beep = wifi_beep, .bird_result = app_event_bird_result, .sleep_check = wifi_sleep_check };
     service.link = bf_wifi_create(&operations, &service);
     if (!service.link) {
         fclose(service.wire);

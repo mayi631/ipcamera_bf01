@@ -21,6 +21,8 @@ static pthread_cond_t upload_condition = PTHREAD_COND_INITIALIZER;
 static pthread_t upload_thread;
 static int upload_running;
 static int upload_stopping;
+static int upload_active;
+static uint64_t upload_resume_ms;
 static cJSON *upload_http;
 static cJSON *upload_notice;
 static unsigned int upload_notice_id;
@@ -599,11 +601,36 @@ next_image:
     return error;
 }
 
+static uint64_t upload_clock_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int app_upload_prepare_sleep(void)
+{
+    pthread_mutex_lock(&upload_mutex);
+    int busy = upload_active || upload_notice || (upload_running && !access(APP_UPLOAD_WAKE, F_OK));
+    if (!busy)
+        upload_resume_ms = upload_clock_ms() + APP_SLEEP_GUARD_MS;
+    pthread_mutex_unlock(&upload_mutex);
+    return busy ? EBUSY : 0;
+}
+
 static void *upload_worker(void *context)
 {
     (void)context;
     while (!stopping()) {
         int access = -1, uploads = -1;
+        pthread_mutex_lock(&upload_mutex);
+        if (upload_clock_ms() < upload_resume_ms) {
+            pthread_mutex_unlock(&upload_mutex);
+            usleep(100000);
+            continue;
+        }
+        upload_active = 1;
+        pthread_mutex_unlock(&upload_mutex);
         if (!app_event_live() && !app_ipcam_Storage_Lock(&access) && !app_ipcam_Storage_UploadLock(&uploads)) {
             glob_t matches = {0};
             if (!glob("/mnt/sd/.capture/task_*/*.upload.json", 0, NULL, &matches)) {
@@ -631,12 +658,17 @@ static void *upload_worker(void *context)
         }
         if (access >= 0)
             close(access);
+        pthread_mutex_lock(&upload_mutex);
+        upload_active = 0;
+        pthread_mutex_unlock(&upload_mutex);
         for (unsigned int interval = 0; interval < 100 && !stopping(); interval++) {
             pthread_mutex_lock(&upload_mutex);
-            int ready = upload_http_ready;
+            int ready = !unlink(APP_UPLOAD_WAKE) || upload_http_ready;
             upload_http_ready = 0;
+            if (ready)
+                upload_active = 1;
             pthread_mutex_unlock(&upload_mutex);
-            if (!unlink(APP_UPLOAD_WAKE) || ready)
+            if (ready)
                 break;
             usleep(100000);
         }

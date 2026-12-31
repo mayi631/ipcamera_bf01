@@ -39,6 +39,8 @@ static pthread_mutex_t capture_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int capture_started;
 static int capture_stopping;
 static int capture_finished = 1;
+static int capture_waiting_storage;
+static uint64_t capture_resume_ms;
 static int capture_discard_error;
 static int capture_discard_requested;
 static cJSON *capture_event;
@@ -90,6 +92,20 @@ static int capture_cancelled(void)
     int stopping = capture_stopping;
     pthread_mutex_unlock(&capture_mutex);
     return stopping || discard;
+}
+
+static void wait_storage_retry(void)
+{
+    pthread_mutex_lock(&capture_mutex);
+    capture_waiting_storage = 1;
+    while (capture_waiting_storage) {
+        pthread_mutex_unlock(&capture_mutex);
+        usleep(200 * 1000);
+        int cancelled = capture_cancelled();
+        pthread_mutex_lock(&capture_mutex);
+        capture_waiting_storage = !cancelled && monotonic_ms() < capture_resume_ms;
+    }
+    pthread_mutex_unlock(&capture_mutex);
 }
 
 static int parse_number(const char *text, int minimum, int maximum, int *value)
@@ -1002,6 +1018,8 @@ wait_for_storage:
 #endif
     task_status(&task, "waiting_for_storage", 0);
     while (app_ipcam_Storage_Acquire(&task.storage_generation, media_bytes, capture_cancelled) != 0) {
+        if (!capture_cancelled())
+            wait_storage_retry();
         if (capture_cancelled()) {
 #ifdef BF01_BOOT_CAPTURE
             app_ipcam_BootVideo_Stop();
@@ -1009,7 +1027,6 @@ wait_for_storage:
             task_status(&task, "interrupted", ECANCELED);
             return NULL;
         }
-        usleep(200 * 1000);
     }
     if (capture_cancelled()) {
 #ifdef BF01_BOOT_CAPTURE
@@ -1207,6 +1224,16 @@ static void *capture_boot_task(void *opaque)
     return NULL;
 }
 
+int app_ipcam_Capture_PrepareSleep(void)
+{
+    pthread_mutex_lock(&capture_mutex);
+    int busy = !capture_finished && !capture_waiting_storage;
+    if (!capture_finished && capture_waiting_storage)
+        capture_resume_ms = monotonic_ms() + APP_SLEEP_GUARD_MS;
+    pthread_mutex_unlock(&capture_mutex);
+    return busy ? EBUSY : 0;
+}
+
 int app_ipcam_Capture_Quiesce(void)
 {
     pthread_mutex_lock(&capture_mutex);
@@ -1242,6 +1269,8 @@ int app_ipcam_Capture_Start(void)
     }
     capture_stopping = 0;
     capture_finished = 0;
+    capture_waiting_storage = 0;
+    capture_resume_ms = 0;
     capture_discard_error = 0;
     capture_discard_requested = 0;
     int result = pthread_create(&capture_thread, NULL, capture_boot_task, NULL);
