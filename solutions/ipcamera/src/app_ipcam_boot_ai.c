@@ -53,6 +53,8 @@ struct ai_job {
     struct bf01_ai_reply frame;
     char model[512];
     float confidence;
+    int bird_enabled;
+    int squirrel_enabled;
     uint32_t timeout_ms;
 #if BF01_BOOT_AI_TEST_INPUT
     char test_image[BF01_BURST_COUNT][512];
@@ -66,7 +68,9 @@ struct ai_result {
     int32_t class_id;
     float score;
     float scores[BF01_BURST_COUNT];
+    float squirrel_scores[BF01_BURST_COUNT];
     unsigned int votes;
+    unsigned int squirrel_votes;
     unsigned int processed;
     uint32_t forward_us;
 };
@@ -87,6 +91,7 @@ static struct bf01_ai_reply response;
 static uint32_t sequence;
 static int received;
 static int ai_allowed;
+static int squirrel_detected;
 
 static uint64_t monotonic_us(void)
 {
@@ -108,6 +113,11 @@ static int interrupted(void)
 int app_ipcam_BootAi_Allowed(void)
 {
     return ai_allowed;
+}
+
+int app_ipcam_BootAi_SquirrelDetected(void)
+{
+    return ai_allowed && squirrel_detected;
 }
 
 static int receive_reply(void *private_data, IPCM_ANON_MSG_S *message)
@@ -225,6 +235,8 @@ static int load_job(struct ai_job *job)
         return error;
     if (policy.confidence_percent)
         job->confidence = (float)policy.confidence_percent / 100.0f;
+    job->bird_enabled = policy.ai_enabled && policy.bird_alarm;
+    job->squirrel_enabled = policy.ai_enabled && policy.squirrel_alarm;
     fprintf(stderr, "[boot-ai] confidence=%.2f source=%s\n", job->confidence,
         policy.confidence_percent ? "APP image_filter_level" : "boot_ai.ini");
     long class_id, timeout_ms;
@@ -368,9 +380,9 @@ static int preflight(const struct bf01_ai_reply *frame)
     return error;
 }
 
-static float bird_score(const float *output)
+static void detection_scores(const float *output, float *bird, float *squirrel)
 {
-    float best = 0;
+    *bird = *squirrel = 0;
     for (unsigned int row = 0; row < 25200; row++) {
         const float *prediction = output + row * 7;
         int valid = 1;
@@ -383,11 +395,42 @@ static float bird_score(const float *output)
             prediction[4] < 0 || prediction[4] > 1 || prediction[5] < 0 || prediction[5] > 1 ||
             prediction[6] < 0 || prediction[6] > 1)
             continue;
-        float score = prediction[4] * prediction[5];
-        if (prediction[5] > prediction[6] && score > best)
-            best = score;
+        if (prediction[5] == prediction[6])
+            continue;
+        int is_squirrel = prediction[6] > prediction[5];
+        float *best = is_squirrel ? squirrel : bird;
+        float score = prediction[4] * prediction[5 + is_squirrel];
+        if (score > *best)
+            *best = score;
     }
-    return best;
+}
+
+static int decide_burst(const struct ai_job *job, struct ai_result *result)
+{
+    if (result->processed != BF01_BURST_COUNT)
+        return EPROTO;
+    float best_bird = 0, best_squirrel = 0;
+    result->votes = result->squirrel_votes = 0;
+    for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
+        float bird = result->scores[index], squirrel = result->squirrel_scores[index];
+        if (!isfinite(bird) || bird < 0 || bird > 1 || !isfinite(squirrel) || squirrel < 0 || squirrel > 1)
+            return EPROTO;
+        result->votes += bird >= job->confidence;
+        result->squirrel_votes += squirrel >= job->confidence;
+        if (bird > best_bird)
+            best_bird = bird;
+        if (squirrel > best_squirrel)
+            best_squirrel = squirrel;
+    }
+    int bird_pass = job->bird_enabled && result->votes >= 2;
+    int squirrel_pass = job->squirrel_enabled && result->squirrel_votes >= 2;
+    result->passed = bird_pass || squirrel_pass;
+    result->class_id = bird_pass ? 0 : squirrel_pass ? 1 : -1;
+    result->score = bird_pass ? best_bird : squirrel_pass ? best_squirrel :
+        (best_bird > best_squirrel ? best_bird : best_squirrel);
+    fprintf(stderr, "[boot-ai] bird=%u enabled=%d squirrel=%u enabled=%d selected=%d\n",
+        result->votes, job->bird_enabled, result->squirrel_votes, job->squirrel_enabled, result->class_id);
+    return 0;
 }
 
 #if BF01_BOOT_AI_TEST_INPUT
@@ -515,17 +558,11 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
             goto done;
         }
         result->forward_us += (uint32_t)(monotonic_us() - started);
-        float score = bird_score(output);
-        result->scores[index] = score;
+        detection_scores(output, &result->scores[index], &result->squirrel_scores[index]);
         result->processed++;
-        result->votes += score >= job->confidence;
-        if (score > result->score)
-            result->score = score;
-        fprintf(stderr, "[boot-ai] photo=%u pts=%llu bird=%.4f vote=%u votes=%u\n", index + 1,
-            (unsigned long long)frame_pts(&job->frame.frames[index]), score, score >= job->confidence, result->votes);
+        fprintf(stderr, "[boot-ai] photo=%u pts=%llu bird=%.4f squirrel=%.4f\n", index + 1,
+            (unsigned long long)frame_pts(&job->frame.frames[index]), result->scores[index], result->squirrel_scores[index]);
     }
-    result->passed = result->votes >= 2;
-    result->class_id = result->passed ? 0 : -1;
 done:
     if (model && runtime.cleanup(model) != 0)
         error = EIO;
@@ -658,15 +695,12 @@ static int run_worker(struct ai_job *job, struct ai_result *result, uint64_t dea
                 error = EIO;
             } else {
                 error = transfer(result_pipe[0], result, sizeof(*result), 0);
-                if (!error && (result->magic != BF01_AI_MAGIC || result->error < 0 ||
-                    (result->passed != 0 && result->passed != 1)))
+                if (!error && (result->magic != BF01_AI_MAGIC || result->error < 0))
                     error = EPROTO;
                 if (!error)
                     error = result->error;
-                if (!error && (result->processed != BF01_BURST_COUNT || result->votes > BF01_BURST_COUNT ||
-                    result->passed != (result->votes >= 2) || !isfinite(result->score) || result->score > 1 ||
-                    (result->passed && (result->score < job->confidence || result->class_id != 0))))
-                    error = EPROTO;
+                if (!error)
+                    error = decide_burst(job, result);
             }
         } else {
             close(job_pipe[1]);
@@ -696,12 +730,15 @@ static void report(const char *state, int error, const struct ai_result *result,
         cJSON_AddNumberToObject(details, "score", result->score);
         cJSON_AddNumberToObject(details, "ptsUs", (double)frame_pts(&job->frame.frames[0]));
         cJSON_AddNumberToObject(details, "birdVotes", result->votes);
+        cJSON_AddNumberToObject(details, "squirrelVotes", result->squirrel_votes);
         cJSON_AddNumberToObject(details, "threshold", job->confidence);
         cJSON *frames = cJSON_AddArrayToObject(details, "frames");
         for (unsigned int index = 0; index < result->processed && index < BF01_BURST_COUNT; index++) {
             cJSON *entry = cJSON_CreateObject();
             cJSON_AddNumberToObject(entry, "ptsUs", (double)frame_pts(&job->frame.frames[index]));
-            cJSON_AddNumberToObject(entry, "score", result->scores[index]);
+            cJSON_AddNumberToObject(entry, "score", result->class_id == 1 ? result->squirrel_scores[index] : result->scores[index]);
+            cJSON_AddNumberToObject(entry, "birdScore", result->scores[index]);
+            cJSON_AddNumberToObject(entry, "squirrelScore", result->squirrel_scores[index]);
             cJSON_AddItemToArray(frames, entry);
         }
         app_event_write_json(AI_RUN_DIR "/result.json", details);
@@ -714,7 +751,8 @@ static void report(const char *state, int error, const struct ai_result *result,
         "[boot_ai]\ninput_source=%s\nstate=%s\nerror=%d\nclass_id=%d\nscore=%.6f\nforward_us=%u\nstorage_allowed=%d\n",
         AI_INPUT_SOURCE, state, error, result->class_id, result->score, result->forward_us, ai_allowed);
     if (written >= 0)
-        written = dprintf(descriptor, "processed=%u\nbird_votes=%u\n", result->processed, result->votes);
+        written = dprintf(descriptor, "processed=%u\nbird_votes=%u\nsquirrel_votes=%u\n",
+            result->processed, result->votes, result->squirrel_votes);
     int closed = close(descriptor);
     if (written >= 0 && closed == 0)
         rename(AI_RUN_DIR "/status.part", AI_RUN_DIR "/status.ini");
@@ -722,6 +760,7 @@ static void report(const char *state, int error, const struct ai_result *result,
 
 int app_ipcam_BootAi_Run(void)
 {
+    squirrel_detected = 0;
     struct ai_job job = {0};
     struct ai_result result = {.class_id = -1};
     ai_allowed = 0;
@@ -794,8 +833,10 @@ int app_ipcam_BootAi_Run(void)
             if (!exchange(BF01_AI_REJECT, job.frame.frames[0].paddr, &reply))
                 break;
     }
-    if (!error && result.passed)
+    if (!error && result.passed) {
         ai_allowed = 1;
+        squirrel_detected = job.squirrel_enabled && result.squirrel_votes >= 2;
+    }
     if (!error && !result.passed)
         error = ENODATA;
     report(ai_allowed ? "passed" : (error == ENODATA ? "rejected" :
@@ -823,6 +864,7 @@ int app_ipcam_BootAi_Discard(void)
 
 int app_ipcam_BootAi_Bypass(void)
 {
+    squirrel_detected = 0;
     struct ai_job job = {0};
     struct ai_result result = {.class_id = -1};
     struct bf01_ai_reply reply = {0};

@@ -31,7 +31,9 @@ rootfs 早启镜像的程序和模板位于只读 `/app`，但本文的可写参
 | --- | --- | --- |
 | `ai_detect_switch` | 启动 AI 门控 | 下一次启动任务，不强制改变正在运行的任务 |
 | `image_filter_level` | 启动 AI 推理配置 | low/medium/high 对应阈值0.30/0.60/0.80；不是准确率保证 |
-| `bird_detect_switch` / `squirrel_detect_switch` / `other_detect_switch` | 事件及分类通知策略 | 控制通知，不分别启停模型；AI关闭时不生成分类识别通知 |
+| `bird_detect_switch` / `squirrel_detect_switch` | 鸟、松鼠分别选择 | AI 开启时，仅已开启且三帧中至少两帧命中的类别允许落盘和上报；AI 关闭沿用 PIR 直通 |
+| `squirrel_drive_switch` | 自动驱离，缺省开 | AI、松鼠检测和驱离均开启且松鼠投票通过后，本地狼嚎 10 秒；关闭驱离不影响检测和保存 |
+| `other_detect_switch` | 其他分类通知策略 | 当前模型只有鸟、松鼠两类，不把未命中当作其他类 |
 | `pir_record_dur` | 启动拍录任务 | APP允许-1/0/10/20/30；-1暂回退10秒，0保留现有不录像语义 |
 | `image_anti_flicker` | 电源频率（ISP 防频闪） | `50Hz` / `60Hz` / `off`，本地缺省 `60Hz`。在线时设置并读回，不在线时保存供相机启动恢复 |
 | `video_resolution` | 直播推流通道 | `2K` / `1080P` / `720P`。直播中切档；下次 `main` 使用保存值，未设置时 1080P。不改录像和抓拍通道 |

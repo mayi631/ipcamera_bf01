@@ -204,29 +204,32 @@ int app_event_policy_field(const char *name)
 {
     return name && (!strcmp(name, "pir_record_dur") || !strcmp(name, "ai_detect_switch") ||
         !strcmp(name, "bird_detect_switch") || !strcmp(name, "squirrel_detect_switch") ||
-        !strcmp(name, "other_detect_switch") || !strcmp(name, "image_filter_level") ||
+        !strcmp(name, "squirrel_drive_switch") || !strcmp(name, "other_detect_switch") || !strcmp(name, "image_filter_level") ||
         !strcmp(name, "datetime_wm_switch") || !strcmp(name, "datetime_wm_format"));
 }
 
 int app_event_policy_load(struct app_event_policy *policy)
 {
     *policy = (struct app_event_policy){
-        .ai_enabled = 1, .bird_alarm = 1, .squirrel_alarm = 1, .record_seconds = 10,
+        .ai_enabled = 1, .bird_alarm = 1, .squirrel_alarm = 1, .squirrel_drive = 1, .record_seconds = 10,
         .datetime_enabled = -1, .datetime_format = -1
     };
     cJSON *saved = NULL;
     int error = app_settings_load(&saved);
     if (error)
         return error;
-    const char *names[] = {"ai_detect_switch", "bird_detect_switch", "squirrel_detect_switch", "other_detect_switch"};
     policy->ai_configured = cJSON_GetObjectItemCaseSensitive(saved, "ai_detect_switch") != NULL;
-    int *destinations[] = {&policy->ai_enabled, &policy->bird_alarm, &policy->squirrel_alarm, &policy->other_alarm};
-    for (size_t index = 0; index < 4; index++) {
-        const cJSON *value = cJSON_GetObjectItemCaseSensitive(saved, names[index]);
+    const struct { const char *name; int *destination; } switches[] = {
+        {"ai_detect_switch", &policy->ai_enabled}, {"bird_detect_switch", &policy->bird_alarm},
+        {"squirrel_detect_switch", &policy->squirrel_alarm}, {"squirrel_drive_switch", &policy->squirrel_drive},
+        {"other_detect_switch", &policy->other_alarm}
+    };
+    for (size_t index = 0; index < sizeof(switches) / sizeof(switches[0]); index++) {
+        const cJSON *value = cJSON_GetObjectItemCaseSensitive(saved, switches[index].name);
         if (value && !cJSON_IsBool(value))
             error = EPROTO;
         else if (value)
-            *destinations[index] = cJSON_IsTrue(value);
+            *switches[index].destination = cJSON_IsTrue(value);
     }
     const cJSON *duration = cJSON_GetObjectItemCaseSensitive(saved, "pir_record_dur");
     if (duration) {

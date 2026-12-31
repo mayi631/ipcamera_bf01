@@ -16,6 +16,7 @@ struct app_event_policy {
     int ai_enabled;
     int bird_alarm;
     int squirrel_alarm;
+    int squirrel_drive;
     int other_alarm;
     int record_seconds;
     int confidence_percent;

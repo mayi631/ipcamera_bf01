@@ -901,8 +901,11 @@ static int queue_boot_images(struct capture_task *task)
         paths[index] = task->photos[index];
     if (strcmp(state, "bypassed")) {
         const cJSON *frames = cJSON_GetObjectItemCaseSensitive(ai, "frames");
-        const cJSON *votes = cJSON_GetObjectItemCaseSensitive(ai, "birdVotes");
-        if (strcmp(state, "passed") || !cJSON_IsNumber(votes) || votes->valueint < 2 ||
+        const cJSON *identity = cJSON_GetObjectItemCaseSensitive(ai, "classId");
+        if (!cJSON_IsNumber(identity) || (identity->valuedouble != 0 && identity->valuedouble != 1))
+            return EPROTO;
+        const cJSON *votes = cJSON_GetObjectItemCaseSensitive(ai, identity->valueint ? "squirrelVotes" : "birdVotes");
+        if (strcmp(state, "passed") || !cJSON_IsNumber(votes) || votes->valueint < 2 || votes->valueint > BF01_BURST_COUNT ||
             cJSON_GetArraySize(frames) != BF01_BURST_COUNT)
             return EPROTO;
         for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
@@ -912,9 +915,11 @@ static int queue_boot_images(struct capture_task *task)
             if (!cJSON_IsNumber(inferred) || inferred->valuedouble != (double)pts)
                 return EPROTO;
         }
-        if (!cJSON_AddNumberToObject(capture_event, "birdDeadlineMs", (double)(monotonic_ms() + APP_BIRD_TIMEOUT_MS)))
-            return ENOMEM;
-        task->waiting_for_species = task->seconds > 0;
+        if (identity->valueint == 0) {
+            if (!cJSON_AddNumberToObject(capture_event, "birdDeadlineMs", (double)(monotonic_ms() + APP_BIRD_TIMEOUT_MS)))
+                return ENOMEM;
+            task->waiting_for_species = task->seconds > 0;
+        }
     }
     return app_event_images(task->directory, capture_event, paths);
 }

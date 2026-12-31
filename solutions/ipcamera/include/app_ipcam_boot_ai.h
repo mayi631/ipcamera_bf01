@@ -7,6 +7,7 @@ int app_ipcam_BootAi_Bypass(void);
 int app_ipcam_BootAi_Discard(void);
 int app_ipcam_BootAi_Worker(void);
 int app_ipcam_BootAi_Allowed(void);
+int app_ipcam_BootAi_SquirrelDetected(void);
 #endif
 
 #endif

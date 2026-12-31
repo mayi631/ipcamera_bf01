@@ -104,8 +104,9 @@ Wi-Fi 保存云端下发的值，只把主控要执行的键放进 `set`。链�
 | `pir_detect_intv` | 整数 | 0、5、10、15、20、25、30，单位分钟 | 0 | 两次抓拍的最小间隔 |
 | `pir_record_dur` | 整数 | -1、0、10、20、30，单位秒 | 10 | 录像时长。-1 由 AI 决定，0 表示不录像 |
 | `ai_detect_switch` | 布尔 | `true` `false` | `true` | AI 总开关。关则鸟、松鼠、其他目标都不通知 |
-| `bird_detect_switch` | 布尔 | `true` `false` | `true` | 鸟类通知。前提是 AI 总开关打开 |
-| `squirrel_detect_switch` | 布尔 | `true` `false` | `true` | 松鼠通知。前提是 AI 总开关打开 |
+| `bird_detect_switch` | 布尔 | `true` `false` | `true` | AI 开启后参与鸟类两票门控、保存及通知 |
+| `squirrel_detect_switch` | 布尔 | `true` `false` | `true` | AI 开启后参与松鼠两票门控、保存及通知 |
+| `squirrel_drive_switch` | 布尔 | `true` `false` | 主控缺省 `true` | 兼容旧全量，支持增量并持久化；AI、松鼠检测、驱离同开且松鼠至少两票时本地狼嚎 10 秒 |
 | `other_detect_switch` | 布尔 | `true` `false` | `false` | 其他目标通知。前提是 AI 总开关打开 |
 | `image_filter_level` | 字符串 | `low` `medium` `high` | `medium` | 图像筛选。前提是 AI 总开关打开 |
 | `image_anti_flicker` | 字符串 | `off` `50Hz` `60Hz` | `60Hz` | 电源频率（ISP 抗闪烁），`off` 关闭防频闪，不改变帧率 |
@@ -249,7 +250,7 @@ Wi-Fi 回答：
 
 ### 6.1 三帧鸟种识别回传（主控已实现，Wi-Fi 和云端待确认）
 
-> 当前联调版 `BF01_REQUIRE_CLOUD_SPECIES=0`：AI 开启且本地投票通过时，三图 HTTP report 业务成功后即可放行同事件录像，不等待 `bird_result`，也不因否定结论阻止上传。回传及 ACK 格式不变。以下鸟种放行条件适用于恢复为 `1` 的正式模式。
+> 当前联调版 `BF01_REQUIRE_CLOUD_SPECIES=0`：鸟类事件三图 HTTP report 业务成功后即可放行同事件录像，不等待 `bird_result`，也不因否定结论阻止上传。回传及 ACK 格式不变。以下鸟种放行条件适用于恢复为 `1` 的正式模式。松鼠事件使用 `detectType=squirrel`，不进入鸟种门控。
 
 AI 开启时，主控按约 500 ms 间隔采集三帧。至少两帧判鸟后，三张图片共用同一个 `eventId`，逐张 prepare、PUT 并分别通知 `file/prepare`、`file/upload`。主控按拍摄顺序把三个文件合到一次 HTTP `purpose=image` 的 `files[]` 上报，成功后按 `fileId` 分别发送 `file/done`。请云端按 `params.eventId` 合并识别，同步 APP，并由 Wi-Fi 用现有 SDIO 请求通道转发**一个最终结论**，不是每张图各发一次。下列报文三选一：
 

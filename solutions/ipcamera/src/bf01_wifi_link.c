@@ -302,6 +302,18 @@ static int apply_set(struct bf_wifi_link *link, const cJSON *request, int *full)
         present++;
     }
     *full = present == sizeof(setting_names) / sizeof(setting_names[0]);
+    const cJSON *drive = item(changes, "squirrel_drive_switch");
+    if (drive) {
+        if (!cJSON_IsBool(drive)) {
+            cJSON_Delete(filtered);
+            return 1;
+        }
+        if (!cJSON_AddBoolToObject(filtered, "squirrel_drive_switch", cJSON_IsTrue(drive))) {
+            cJSON_Delete(filtered);
+            return 2;
+        }
+        present++;
+    }
     const cJSON *resolution = item(changes, "video_resolution");
     if (resolution) {
         if (!choice(resolution, "2K", "1080P", "720P")) {

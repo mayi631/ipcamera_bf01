@@ -7,6 +7,7 @@
 
 int app_ipcam_Beep_Control(const cJSON *request, cJSON *reply);
 int app_ipcam_Beep_Play(unsigned int id);
+int app_ipcam_SquirrelDrive(void);
 int app_ipcam_Beep_Preflight(unsigned int id, int master_override);
 
 int app_ipcam_Playback_Start(void);

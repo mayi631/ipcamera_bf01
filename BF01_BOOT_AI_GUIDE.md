@@ -61,7 +61,7 @@ test_image_3 = boot_ai_test/input_3.rgbp
 启动完成后直接重跑应用来代表新一轮上电流程。图片缺失、长度不符或读取失败，均拒绝
 并停录，不回退到镜头输入。不要同时启动会消费 `/dev/ipcm_anon` 的 `alios_cli`。
 
-检查 `/run/ipcamera-ai/status.ini` 的 `input_source=file_test`、`processed`、`bird_votes` 和 `storage_allowed`，以及 `/run/ipcamera-ai/result.json` 的三帧 PTS、得分和阈值。任务结果见 `/run/ipcamera-capture/status.ini`。本地通过后应新增三张 JPEG；启用录像时，联调版在三图上报成功后发布 MP4，正式模式还需云端确认具体鸟种。未通过本地门控时不新增 SD 媒体。
+检查 `/run/ipcamera-ai/status.ini` 的 `input_source=file_test`、`processed`、`bird_votes`、`squirrel_votes` 和 `storage_allowed`，以及 `/run/ipcamera-ai/result.json` 的三帧 PTS、两类得分和阈值。任务结果见 `/run/ipcamera-capture/status.ini`。本地通过后应新增三张 JPEG；鸟类录像在联调版三图上报成功后发布，正式模式还需云端确认具体鸟种。松鼠录像不等鸟种确认。未通过本地门控时不新增 SD 媒体。
 
 测试后恢复正式模式，必须重新构建并部署应用，不是只改 INI：
 
@@ -83,7 +83,7 @@ Make 会跟踪宏值变化并自动重编识别对象，无需 clean；发布版
   │    └─ CHN1 640×640 RGB planar → 三张照片各自对应一帧，缓存在 RAM
   └─ bind → VPSS-GRP2 CHN0 1920×1440 → bind → VENC4 → 音视频 RAM 环形缓存
 大核 Linux 驱动/IPC 就绪 → 加载一次模型 → TPU 依次推理三帧
-  ├─ ≥2 票并获小核确认 → 上传三图、续录 → 三图上报成功后发布 MP4（正式模式还需确认具体鸟种）
+  ├─ 已开启类别 ≥2 票并获小核确认 → 上传三图、续录 → 仅鸟类录像走鸟种门控
   └─ 未检出/异常/超时 → 通知小核停录、丢弃缓存 → 不启动 SD 媒体落盘业务
 ```
 
@@ -126,8 +126,9 @@ timeout_ms = 12000
 
 - `model`：绝对路径，或相对于正在运行的 `ipcamera` 可执行文件目录。
 - `confidence`：`objectness × 最大类别概率`，范围 `(0,1]`。
-- `class_id=0` 为鸟，兼容旧 `-1` 但仍只计算鸟票；配置为 `1` 会拒绝运行。APP 的 `image_filter_level` 已设置时优先使用其 30% / 60% / 80% 门限。
-- 每帧仅取有效区域中鸟类概率高于另一类别的最高得分，达到门限计一票。三帧全部完成且至少两票才通过；一帧的多个检测框不能重复计票。
+- `boot_ai.ini` 的 `class_id` 是旧配置，保持 `0` 或 `-1`，实际类别选择由 APP 开关控制。模型输出 0 为鸟、1 为松鼠。APP 的 `image_filter_level` 已设置时优先使用其 30% / 60% / 80% 门限。
+- 每个有效框归入概率较高的类别，平分跳过。每帧每类最高得分达到门限计一票；三帧全部完成且某个已开启类别至少两票才通过，不能跨类累加。两类均通过时事件优先报鸟，仍可自动驱离松鼠。
+- 松鼠投票通过且开启自动驱离时，每个启动事件仅排队一次狼嚎。直播取消、AI 关闭、松鼠检测关闭不会触发。驱离不依赖上传结果。
 - 工作进程总时限 `timeout_ms` 为 1000–20000 ms，涵盖模型加载、预处理和推理。
   大核门控另有约 28 秒总期限；小核从媒体启动后最多等待 45 秒的判定。
 

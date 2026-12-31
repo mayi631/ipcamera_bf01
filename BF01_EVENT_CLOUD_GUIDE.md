@@ -11,9 +11,9 @@
 ## 上电事件
 
 - 小核以 500 ms 为目标间隔采集三帧，逐帧保留与 JPEG 同 PTS 的 RGB 输入。小核 AI IPC 已升为 v2，部署时必须同时更新 `yoc.bin` 和含 `/app/ipcamera` 的 rootfs。
-- `ai_detect_switch=true`：三帧各做一次推理，至少两帧判鸟才保存照片并续录。拒绝/错误不上传；相机控制服务仍可响应直播。
+- `ai_detect_switch=true`：三帧各做一次推理，鸟、松鼠分别投票，已开启的同一类别至少两票才保存照片并续录。拒绝/错误不上传；相机控制服务仍可响应直播。
 - `ai_detect_switch=false`：走原有 bypass 协议释放 AI 资源，不运行模型，直接保存并排队上传。
-- 三张 JPG 在续录前作为一个 `image.upload.json` 入队，和 MP4 共用 `eventId`。AI 开启时，当前联调版（`solutions/ipcamera/include/app_ipcam_event.h` 中 `BF01_REQUIRE_CLOUD_SPECIES=0`）在三张图片全部上传、合并 HTTP report 业务成功且录像录完后发布 MP4，创建 `cloud_video.upload.json`。仅 PUT 成功或 Wi-Fi ACK 不放行。联调期间仍处理 `bird_result`，但不以其结果决定是否上传。
+- 三张 JPG 在续录前作为一个 `image.upload.json` 入队，和 MP4 共用 `eventId`。松鼠事件录完即可发布录像，不进入鸟种确认流程。以下门控仅适用于鸟类：当前联调版（`solutions/ipcamera/include/app_ipcam_event.h` 中 `BF01_REQUIRE_CLOUD_SPECIES=0`）在三张图片全部上传、合并 HTTP report 业务成功且录像录完后发布 MP4，创建 `cloud_video.upload.json`。仅 PUT 成功或 Wi-Fi ACK 不放行。联调期间仍处理 `bird_result`，但不以其结果决定是否上传。
 - 将开关改为 `1` 并重新编译恢复正式模式：还需同事件具体鸟种确认，否定结果会丢弃缓存。两种模式下，入队后 120 秒仍未满足条件则清理录像缓存。决策记录位于 `/run/ipcamera-ai/bird-<eventId>.json`；回传扩展见 `WIFI模块通讯/主控与WIFI属性联动协议.md` 第 6.1 节。
 - 默认录像 10 秒。支持 APP `pir_record_dur=0/10/20/30`；0 仅上传照片，不生成 MP4。`-1` 的 AI 动态时长缺少业务定义，返回非成功，不假装已经实现。
 - 事件时间由首张照片 PTS 与当前媒体 PTS 的差值映射至 Linux 时间。时钟未同步时，仅能在同一次 Linux 启动内恢复时间；跨启动且没有可信时间的任务暂停待核对，不伪造时间。
@@ -34,8 +34,9 @@
 | APP 协议字段 | 作用 |
 | --- | --- |
 | `ai_detect_switch` | 下一次上电事件是否做识别，不追溯已完成的门控 |
-| `bird_detect_switch` | 识别为 bird 时的报警推送标记 |
-| `squirrel_detect_switch` | 识别为 squirrel 时的报警推送标记 |
+| `bird_detect_switch` | 鸟类事件门控及报警推送 |
+| `squirrel_detect_switch` | 松鼠事件门控及报警推送 |
+| `squirrel_drive_switch` | 自动播放狼嚎 10 秒，不改变上传策略 |
 | `other_detect_switch` | 识别为 other 时的报警推送标记 |
 | `pir_record_dur` | 下一次事件录像时长 |
 
@@ -43,15 +44,15 @@
 
 事件开始时固定报警策略快照，上传中途收到设置不会改变已拍事件的含义。AI 关闭的事件当前约定 `detectType=other, alarm=false`，仍上传媒体；需要真实 APP/云端确认这一约定。
 
-模型目前有 class 0/1，2026-11-12用户确认 class 0 为鸟类，已在源码资源 `resource/preview/cloud.ini` 固化为 `bird`。class 1 标签仍待确认，不猜成 squirrel；相关模型边界见 `BF01_BOOT_AI_GUIDE.md`。工厂配置如下，随固件打包：
+模型目前有 class 0/1。class 0 为鸟类，2026-12-31 用松鼠样图实测 class 1，按松鼠映射，不能细分物种。`resource/preview/cloud.ini` 工厂配置如下：
 
 ```ini
 [cloud]
 class_0 = bird
-class_1 =
+class_1 = squirrel
 ```
 
-允许映射为 `bird`、`squirrel`、`other`。保留空值时，AI 通过的文件显示 `waiting_class_mapping`，不上传错误标签。按上述目录规则选择的运行时 `cloud.ini` 优先于程序同目录工厂配置；客户正常使用不需要编辑配置。
+允许映射为 `bird`、`squirrel`、`other`。运行时 `cloud.ini` 优先于程序同目录工厂配置；兼容旧配置 `class_1` 缺失或留空，回退到 `squirrel`。无效映射显示 `waiting_class_mapping`。
 
 已有 Wi-Fi 服务仍保留其历史上对其他未实现属性的 deferred 策略。这次仅落实上述字段，不能把全量 `set` ACK0 宣称为所有属性都已有真实执行后端。
 

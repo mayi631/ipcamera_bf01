@@ -50,7 +50,8 @@ static int value_valid(const cJSON *field)
     if (!strcmp(field->string, "datetime_wm_format"))
         return choice(field, "yyyy-MM-dd HH:mm:ss", "MM/dd/yyyy HH:mm:ss", "dd-MM-yyyy HH:mm:ss");
     if (!strcmp(field->string, "ai_detect_switch") || !strcmp(field->string, "bird_detect_switch") ||
-        !strcmp(field->string, "squirrel_detect_switch") || !strcmp(field->string, "other_detect_switch") ||
+        !strcmp(field->string, "squirrel_detect_switch") || !strcmp(field->string, "squirrel_drive_switch") ||
+        !strcmp(field->string, "other_detect_switch") ||
         !strcmp(field->string, "brand_wm_switch") || !strcmp(field->string, "datetime_wm_switch") ||
         !strcmp(field->string, "mic_switch") || !strcmp(field->string, "status_led_switch") ||
         !strcmp(field->string, "beep_switch") || !strcmp(field->string, "capture_enabled"))

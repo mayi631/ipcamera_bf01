@@ -186,6 +186,8 @@ static int resolve_detection(cJSON *job)
             strcpy(name, "/cloud.ini");
         }
         ini_gets("cloud", key, "", label, sizeof(label), config);
+        if (!label[0] && identity->valueint == 1)
+            strcpy(label, "squirrel");
         if (strcmp(label, "bird") && strcmp(label, "squirrel") && strcmp(label, "other"))
             return ENOKEY;
     }
@@ -402,8 +404,10 @@ static int process_job(const char *manifest, cJSON *job)
         return EPROTO;
     }
     const cJSON *ai = cJSON_GetObjectItemCaseSensitive(job, "ai");
+    const cJSON *identity = cJSON_GetObjectItemCaseSensitive(ai, "classId");
+    int squirrel = !strcmp(app_event_text(ai, "state"), "passed") && cJSON_IsNumber(identity) && identity->valuedouble == 1;
     if (!strcmp(app_event_text(job, "purpose"), "cloud_video") &&
-        strcmp(app_event_text(ai, "state"), "bypassed") && app_event_bird_status(job))
+        !squirrel && strcmp(app_event_text(ai, "state"), "bypassed") && app_event_bird_status(job))
         return EPERM;
     if (*app_event_text(job, "reconciliationRequired")) {
         if (!current_boot_job(job))

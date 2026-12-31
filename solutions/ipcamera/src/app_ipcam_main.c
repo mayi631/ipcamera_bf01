@@ -445,6 +445,12 @@ int main(int argc, char *argv[])
 
     if (app_ipcam_Playback_Start() != 0)
         fprintf(stderr, "[audio] playback unavailable; capture and preview remain enabled\n");
+#ifdef BF01_BOOT_CAPTURE
+    else if (!live_only && app_ipcam_BootAi_SquirrelDetected() && !app_event_boot_cancelled()) {
+        int drive_error = app_ipcam_SquirrelDrive();
+        fprintf(stderr, "[boot-ai] squirrel drive queue result=%d\n", drive_error);
+    }
+#endif
 
     /* create rtsp server */
     APP_CHK_RET(app_ipcam_Rtsp_Server_Create(), "create rtsp server");
