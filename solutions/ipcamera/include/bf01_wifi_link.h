@@ -30,6 +30,7 @@ unsigned int bf_wifi_next_id(const struct bf_wifi_link *link);
 void bf_wifi_destroy(struct bf_wifi_link *link);
 void bf_wifi_reset(struct bf_wifi_link *link);
 int bf_wifi_step(struct bf_wifi_link *link, uint64_t monotonic_ms, uint64_t realtime_ms);
+int bf_wifi_poll_interval_ms(const struct bf_wifi_link *link, uint64_t monotonic_ms);
 int bf_wifi_enqueue(struct bf_wifi_link *link, const cJSON *request);
 int bf_wifi_retry_http(struct bf_wifi_link *link);
 const cJSON *bf_wifi_http(const struct bf_wifi_link *link, uint64_t realtime_ms);

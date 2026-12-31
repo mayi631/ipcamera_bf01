@@ -367,8 +367,18 @@ int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
                 return EINVAL;
         }
         int mode_error = stream_resolve_channel(size, &requested_channel);
-        if (!mode_error)
-            mode_error = app_event_set_live(1);
+        if (mode_error)
+            return mode_error;
+        pthread_mutex_lock(&stream_mutex);
+        int same_session = stream_running && !stream_stopping && stream_target_channel == requested_channel &&
+            !strcmp(stream_id, identity->valuestring) && !strcmp(stream_url, url->valuestring);
+        int pushing = !strcmp(stream_state, "pushing");
+        pthread_mutex_unlock(&stream_mutex);
+        if (same_session && app_event_live()) {
+            app_ipcam_Stream_Status(reply);
+            return pushing ? 0 : EINPROGRESS;
+        }
+        mode_error = app_event_set_live(1);
         if (!mode_error)
             mode_error = app_ipcam_Capture_Quiesce();
         if (!mode_error)

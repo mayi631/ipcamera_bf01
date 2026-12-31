@@ -649,7 +649,7 @@ static int wifi_stream(void *context, const cJSON *request)
     if (cJSON_IsString(action) && !strcmp(action->valuestring, "start") &&
         (!cJSON_IsString(protocol) || strcmp(protocol->valuestring, "RTSP")))
         return 1;
-    if (cJSON_IsString(action) && !strcmp(action->valuestring, "start") && app_event_set_live(1))
+    if (cJSON_IsString(action) && !strcmp(action->valuestring, "start") && !app_event_live() && app_event_set_live(1))
         return 2;
     int error = live_apply(service, request);
     int busy = error == EINPROGRESS || error == EBUSY || error == ENOENT || error == ECONNREFUSED || error == ETIMEDOUT;
@@ -663,6 +663,8 @@ static int wifi_stream(void *context, const cJSON *request)
             service->live_pending = copy;
         }
     } else {
+        if (service->live_pending)
+            service->live_poll_after = 0;
         cJSON_Delete(service->live_pending);
         service->live_pending = NULL;
     }
@@ -1184,7 +1186,8 @@ int app_ipcam_Wifi_Service(void)
                     service.last_error = 0;
             }
             struct pollfd control = { .fd = listener, .events = POLLIN };
-            if (poll(&control, 1, 50) > 0 && control.revents & POLLIN)
+            int interval = now < transport_retry_after ? 50 : bf_wifi_poll_interval_ms(service.link, now);
+            if (poll(&control, 1, interval) > 0 && control.revents & POLLIN)
                 serve_control(&service, listener);
         }
         app_ipcam_Storage_FormatStop();

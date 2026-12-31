@@ -11,6 +11,7 @@
 #define WIFI_QUEUE 8U
 #define WIFI_CACHE 8U
 #define WIFI_RETRY_MS 3000U
+#define STREAM_POLL_MS 40U
 #define PLAY_START_WAIT_MS 12000U
 
 struct wifi_cache {
@@ -657,6 +658,7 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
         } else if (equals(command, "beep")) {
             accepted = handle_beep(link, request, ack);
         } else if (equals(command, "stream")) {
+            fprintf(stderr, "[wifi-link] stream id=%u uptime_ms=%llu\n", id, (unsigned long long)monotonic);
             if (!stream_valid(request, now))
                 accepted = 1;
             else {
@@ -672,7 +674,7 @@ static int receive_message(struct bf_wifi_link *link, uint64_t monotonic, uint64
                         strcpy(link->stream_body, link->peer);
                         link->stream_retry_id = 0;
                         link->stream_deadline = monotonic + BF_WIFI_STREAM_ACK_WAIT_MS;
-                        link->stream_poll_after = monotonic + 100;
+                        link->stream_poll_after = monotonic + STREAM_POLL_MS;
                         link->stream_result = EINPROGRESS;
                         cJSON_Delete(ack);
                         cJSON_Delete(request);
@@ -721,7 +723,7 @@ static int complete_stream(struct bf_wifi_link *link, uint64_t monotonic)
         link->stream_result = 2;
     if (link->stream_result == EINPROGRESS && monotonic >= link->stream_poll_after) {
         int streamed = link->ops.stream(link->context, link->stream_pending);
-        link->stream_poll_after = monotonic + 100;
+        link->stream_poll_after = monotonic + STREAM_POLL_MS;
         if (streamed != EINPROGRESS)
             link->stream_result = result(streamed);
     }
@@ -1017,6 +1019,13 @@ static int send_request(struct bf_wifi_link *link, uint64_t monotonic, uint64_t 
     return 0;
 }
 
+int bf_wifi_poll_interval_ms(const struct bf_wifi_link *link, uint64_t monotonic)
+{
+    if (link->parts.count && monotonic - link->parts.started < 500)
+        return 5;
+    return link->stream_pending ? 20 : 50;
+}
+
 int bf_wifi_step(struct bf_wifi_link *link, uint64_t monotonic, uint64_t realtime)
 {
     if (!link)
@@ -1041,6 +1050,12 @@ int bf_wifi_step(struct bf_wifi_link *link, uint64_t monotonic, uint64_t realtim
     if (link->parts.count)
         return 0;
     poll_play(link, monotonic);
+    if (link->stream_pending && !link->attempts && link->count) {
+        const cJSON *head = link->queue[link->head];
+        if (equals(item(head, "cmd"), "get") &&
+            (equals(item(head, "name"), "status") || equals(item(head, "name"), "dps")))
+            return 0;
+    }
     if (link->report_needed && monotonic >= link->storage_report_after) {
         error = queue_report(link);
         if (error && !link->count)
