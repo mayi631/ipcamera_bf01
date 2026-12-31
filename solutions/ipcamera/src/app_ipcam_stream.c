@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include "app_ipcam_paramparse.h"
 #include "app_ipcam_stream.h"
+#include "app_ipcam_settings.h"
 #include "app_ipcam_live_audio.h"
 #include "bf01_rtsp_publish.h"
 #include "cvi_mbuf.h"
@@ -25,6 +26,8 @@ static int stream_stopping;
 static int stream_error;
 static unsigned int stream_generation;
 static unsigned int stream_channel;
+static unsigned int stream_target_channel;
+static int stream_switching;
 static uint64_t stream_frames;
 static uint64_t stream_expiry;
 static unsigned int stream_reconnects;
@@ -42,7 +45,7 @@ static uint64_t stream_clock(void)
 static int stopping(void)
 {
     pthread_mutex_lock(&stream_mutex);
-    int result = stream_stopping;
+    int result = stream_stopping || stream_switching;
     pthread_mutex_unlock(&stream_mutex);
     return result;
 }
@@ -203,7 +206,7 @@ static int stream_session(void)
         }
         pthread_mutex_lock(&stream_mutex);
         stream_frames++;
-        if (!stream_stopping && strcmp(stream_state, "pushing")) {
+        if (!stream_stopping && !stream_switching && strcmp(stream_state, "pushing")) {
             strcpy(stream_state, "pushing");
             stream_error = 0;
             stream_generation++;
@@ -235,12 +238,24 @@ static int stream_retryable(int error)
 static void *stream_worker(void *context)
 {
     (void)context;
-    int error;
+    int error = 0;
     unsigned int delay = 500;
-    for (;;) {
+    pthread_mutex_lock(&stream_mutex);
+    while (!stream_stopping) {
+        if (stream_switching) {
+            stream_channel = stream_target_channel;
+            stream_switching = 0;
+            stream_frames = 0;
+            stream_error = 0;
+            delay = 500;
+        }
         uint64_t previous_frames = stream_frames;
+        pthread_mutex_unlock(&stream_mutex);
         error = stream_session();
-        if (stopping() || !stream_retryable(error) || !stream_expiry)
+        pthread_mutex_lock(&stream_mutex);
+        if (stream_switching)
+            continue;
+        if (stream_stopping || !stream_retryable(error) || !stream_expiry)
             break;
         if (app_event_realtime() >= stream_expiry) {
             error = ESTALE;
@@ -248,7 +263,6 @@ static void *stream_worker(void *context)
         }
         if (stream_frames != previous_frames)
             delay = 500;
-        pthread_mutex_lock(&stream_mutex);
         stream_error = error;
         strcpy(stream_state, "starting");
         stream_reconnects++;
@@ -259,15 +273,13 @@ static void *stream_worker(void *context)
         uint64_t deadline = stream_clock() + delay;
         while (!stopping() && stream_clock() < deadline && app_event_realtime() < stream_expiry)
             usleep(100000);
-        if (stopping())
-            break;
+        pthread_mutex_lock(&stream_mutex);
         if (app_event_realtime() >= stream_expiry) {
             error = ESTALE;
             break;
         }
         delay = delay < 2500 ? delay * 2 : 5000;
     }
-    pthread_mutex_lock(&stream_mutex);
     stream_error = stream_stopping ? 0 : error;
     strcpy(stream_state, stream_stopping ? "idle" : "fail");
     stream_generation++;
@@ -287,9 +299,37 @@ void app_ipcam_Stream_Status(cJSON *reply)
     cJSON_AddNumberToObject(status, "generation", stream_generation);
     cJSON_AddNumberToObject(status, "errno", stream_error);
     cJSON_AddNumberToObject(status, "frames", (double)stream_frames);
+    APP_VENC_CHN_CFG_S *encoder = stream_running ? stream_encoder(stream_channel) : NULL;
+    if (encoder) {
+        cJSON_AddNumberToObject(status, "channel", stream_channel);
+        cJSON_AddNumberToObject(status, "width", encoder->u32Width);
+        cJSON_AddNumberToObject(status, "height", encoder->u32Height);
+    }
     cJSON_AddNumberToObject(status, "reconnects", stream_reconnects);
     cJSON_AddItemToObject(reply, "stream", status);
     pthread_mutex_unlock(&stream_mutex);
+}
+
+int app_ipcam_Stream_Resolution(const cJSON *value)
+{
+    const struct app_live_size *size = app_ipcam_Stream_ProfileSize(value);
+    if (!size)
+        return EINVAL;
+    unsigned int channel;
+    int error = stream_resolve_channel(size, &channel);
+    if (error)
+        return error;
+    pthread_mutex_lock(&stream_mutex);
+    if (stream_running && !stream_stopping && channel != stream_target_channel) {
+        fprintf(stderr, "[live] video_resolution=%s channel=%u->%u\n",
+            value->valuestring, stream_target_channel, channel);
+        stream_target_channel = channel;
+        stream_switching = 1;
+        strcpy(stream_state, "starting");
+        stream_generation++;
+    }
+    pthread_mutex_unlock(&stream_mutex);
+    return 0;
 }
 
 int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
@@ -314,6 +354,18 @@ int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
             !(expiry->valuedouble >= 1000000000000.0 && expiry->valuedouble <= 9999999999999.0) ||
             expiry->valuedouble <= (double)app_event_realtime())
             return ESTALE;
+        if (!strcasecmp(profile->valuestring, "main")) {
+            cJSON *settings = NULL;
+            int load_error = app_settings_load(&settings);
+            if (load_error && load_error != ENOENT)
+                fprintf(stderr, "[live] settings errno=%d, using default main profile\n", load_error);
+            const cJSON *resolution = cJSON_GetObjectItemCaseSensitive(settings, "video_resolution");
+            if (resolution)
+                size = app_ipcam_Stream_ProfileSize(resolution);
+            cJSON_Delete(settings);
+            if (!size)
+                return EINVAL;
+        }
         int mode_error = stream_resolve_channel(size, &requested_channel);
         if (!mode_error)
             mode_error = app_event_set_live(1);
@@ -349,7 +401,7 @@ int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
         if (!error)
             error = app_event_set_live(0);
     } else if (stream_running) {
-        if (stream_channel != requested_channel || strcmp(stream_id, identity->valuestring) ||
+        if (stream_target_channel != requested_channel || strcmp(stream_id, identity->valuestring) ||
             strcmp(stream_url, url->valuestring)) {
             if (!stream_stopping && stream_channel != requested_channel)
                 fprintf(stderr, "[live] switch profile=%s channel=%u->%u\n",
@@ -365,6 +417,8 @@ int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply)
         error = stream_error ? stream_error : EIO;
     } else {
         stream_channel = requested_channel;
+        stream_target_channel = requested_channel;
+        stream_switching = 0;
         strcpy(stream_id, identity->valuestring);
         strcpy(stream_url, url->valuestring);
         strcpy(stream_state, "starting");

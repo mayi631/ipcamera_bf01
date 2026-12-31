@@ -45,6 +45,8 @@ static int value_valid(const cJSON *field)
         return integer(field, 0, 100);
     if (!strcmp(field->string, "image_anti_flicker"))
         return choice(field, "off", "50Hz", "60Hz");
+    if (!strcmp(field->string, "video_resolution"))
+        return choice(field, "2K", "1080P", "720P");
     if (!strcmp(field->string, "datetime_wm_format"))
         return choice(field, "yyyy-MM-dd HH:mm:ss", "MM/dd/yyyy HH:mm:ss", "dd-MM-yyyy HH:mm:ss");
     if (!strcmp(field->string, "ai_detect_switch") || !strcmp(field->string, "bird_detect_switch") ||

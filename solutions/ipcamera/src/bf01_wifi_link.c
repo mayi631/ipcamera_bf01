@@ -290,6 +290,18 @@ static int apply_set(struct bf_wifi_link *link, const cJSON *request, int *full)
         present++;
     }
     *full = present == sizeof(setting_names) / sizeof(setting_names[0]);
+    const cJSON *resolution = item(changes, "video_resolution");
+    if (resolution) {
+        if (!choice(resolution, "2K", "1080P", "720P")) {
+            cJSON_Delete(filtered);
+            return 1;
+        }
+        if (!cJSON_AddStringToObject(filtered, "video_resolution", resolution->valuestring)) {
+            cJSON_Delete(filtered);
+            return 2;
+        }
+        present++;
+    }
     const cJSON *format = item(changes, "memory_format");
     if (format && !cJSON_IsTrue(format))
         accepted = 1;

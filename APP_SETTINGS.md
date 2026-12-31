@@ -34,6 +34,7 @@ rootfs 早启镜像的程序和模板位于只读 `/app`，但本文的可写参
 | `bird_detect_switch` / `squirrel_detect_switch` / `other_detect_switch` | 事件及分类通知策略 | 控制通知，不分别启停模型；AI关闭时不生成分类识别通知 |
 | `pir_record_dur` | 启动拍录任务 | APP允许-1/0/10/20/30；-1暂回退10秒，0保留现有不录像语义 |
 | `image_anti_flicker` | 电源频率（ISP 防频闪） | `50Hz` / `60Hz` / `off`，本地缺省 `60Hz`。在线时设置并读回，不在线时保存供相机启动恢复 |
+| `video_resolution` | 直播推流通道 | `2K` / `1080P` / `720P`。直播中切档；下次 `main` 使用保存值，未设置时 1080P。不改录像和抓拍通道 |
 | `spk_vol` | DAC设置、状态查询、播放初始化后恢复 | 改音量，不主动开启功放或播放声音 |
 | `beep_switch` / `beep_volume` | 本地提示音开关和 PCM 音量 | 默认开启、100%；独立于 `mic_switch`，受总音量 `spk_vol` 限制 |
 | `mic_switch` | ADC、录像和云端直播的麦克风开关 | 录像和直播共用统一配置；直播仅在明确开启时采音，关闭时丢弃缓存并发送静音 PCMA，不用重新推流；MP4 仍用 AAC |

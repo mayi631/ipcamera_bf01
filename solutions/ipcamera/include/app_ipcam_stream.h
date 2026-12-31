@@ -17,16 +17,17 @@ static inline const struct app_live_size *app_ipcam_Stream_ProfileSize(const cJS
     if (!cJSON_IsString(profile))
         return NULL;
     const char *name = profile->valuestring;
-    if (!strcasecmp(name, "QHD"))
+    if (!strcasecmp(name, "QHD") || !strcasecmp(name, "2K"))
         return &qhd;
-    if (!strcasecmp(name, "FHD") || !strcasecmp(name, "main"))
+    if (!strcasecmp(name, "FHD") || !strcasecmp(name, "main") || !strcasecmp(name, "1080P"))
         return &fhd;
-    if (!strcasecmp(name, "HD") || !strcasecmp(name, "sub"))
+    if (!strcasecmp(name, "HD") || !strcasecmp(name, "sub") || !strcasecmp(name, "720P"))
         return &hd;
     return NULL;
 }
 
 int app_ipcam_Stream_Apply(const cJSON *request, cJSON *reply);
+int app_ipcam_Stream_Resolution(const cJSON *value);
 void app_ipcam_Stream_Status(cJSON *reply);
 void app_ipcam_Stream_Stop(void);
 

@@ -108,6 +108,7 @@ Wi-Fi 保存云端下发的值，只把主控要执行的键放进 `set`。链�
 | `other_detect_switch` | 布尔 | `true` `false` | `false` | 其他目标通知。前提是 AI 总开关打开 |
 | `image_filter_level` | 字符串 | `low` `medium` `high` | `medium` | 图像筛选。前提是 AI 总开关打开 |
 | `image_anti_flicker` | 字符串 | `off` `50Hz` `60Hz` | `60Hz` | 电源频率（ISP 抗闪烁），`off` 关闭防频闪，不改变帧率 |
+| `video_resolution` | 字符串 | `2K` `1080P` `720P` | 未设置时 `main` 为 1080P | 全量可带，兼容旧版全量；增量切换当前直播并保存 |
 | `brand_wm_switch` | 布尔 | `true` `false` | `true` | 品牌水印 |
 | `datetime_wm_switch` | 布尔 | `true` `false` | `true` | 日期时间水印 |
 | `datetime_wm_format` | 字符串 | 见下 | `MM/dd/yyyy HH:mm:ss` | 水印时间格式 |
@@ -278,12 +279,14 @@ AI 开启时，主控按约 500 ms 间隔采集三帧。至少两帧判鸟后，
 | `pushProtocol` | `RTMP`、`RTSP` 或 `GB28181`。不认识则确认 `result` 为 1 |
 | `pushUrl` | 推流地址。过期或为空则确认 `result` 为 1，不推流 |
 | `channel` | 默认 `ch1` |
-| `profile` | BF01 三档扩展：`QHD` = 2560×1440（2K），`FHD` = 1920×1080，`HD` = 1280×720。兼容 `main`（FHD）、`sub`（HD） |
+| `profile` | BF01 三档扩展：`QHD` = 2560×1440（2K），`FHD` = 1920×1080，`HD` = 1280×720。`main` 读已保存的 `video_resolution`，未设置时为 FHD；`sub` 仍为 HD |
 | `expireTime` | 13 位毫秒。当前时间已经超过它，确认 `result` 为 1 |
 
 主控确认 `result` 为 0 表示已经在推。摄像机未就绪则确认 `result` 为 2，不推流。
 
-BF01 使用 RTSP。切档时 Wi-Fi 用新的报文 `id` 再发一次 `action:"start"`，在 `profile` 中传目标档位，`streamId` 和 `pushUrl` 可以不变，不必先发 `stop`。同一流、同一地址、同一档位不重连；换档时主控切换现有编码通道，待新档首帧推送成功后才确认成功。
+模组收到云端 `PropertySet.params.dps.video_resolution` 后，转发例如 `{"cmd":"set","id":52,"dps":{"video_resolution":"2K"}}`。无需再发 `start`。非直播时只保存；直播时沿用原 `streamId` 和 `pushUrl`，换档重建 RTSP 发布连接，同档不重连。`set` 的 ACK0 表示保存成功且切换请求已受理，不代表手机已出画面；新档首帧推送后另报 `stream state=pushing`，最终失败报 `fail`。
+
+兼容旧版：用新的报文 `id` 再发一次 `action:"start"`，显式 `profile` 指定本次档位，不改持久化参数。
 
 停止：
 

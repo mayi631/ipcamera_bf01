@@ -284,7 +284,20 @@ static int wifi_apply(void *context, const cJSON *changes, int full)
         int error = 0;
         if (!strcmp(field->string, "memory_format"))
             continue;
-        if (!strcmp(field->string, "image_anti_flicker")) {
+        if (!strcmp(field->string, "video_resolution")) {
+            if (app_event_live()) {
+                cJSON *request = cJSON_CreateObject();
+                cJSON *reply = NULL;
+                if (!request || !cJSON_AddStringToObject(request, "operation", "resolution") ||
+                    !cJSON_AddStringToObject(request, "video_resolution", field->valuestring))
+                    error = ENOMEM;
+                else
+                    error = app_ipcam_WifiCamera_Request(request, &reply);
+                cJSON_Delete(reply);
+                cJSON_Delete(request);
+            }
+            cJSON_AddNumberToObject(failure, "video_resolution_errno", error);
+        } else if (!strcmp(field->string, "image_anti_flicker")) {
             cJSON *request = cJSON_CreateObject();
             cJSON *reply = NULL;
             if (request) {
@@ -322,7 +335,8 @@ static int wifi_apply(void *context, const cJSON *changes, int full)
                 error = ENOSYS;
         } else if (strcmp(field->string, "status_led_switch"))
             error = ENOSYS;
-        int deferred = (error == ENOSYS && strcmp(field->string, "memory_format")) ||
+        int deferred = (error == ENOSYS && strcmp(field->string, "memory_format") &&
+            strcmp(field->string, "video_resolution")) ||
             (!strcmp(field->string, "image_anti_flicker") &&
              (error == ENOENT || error == ECONNREFUSED));
         if ((!error || deferred) &&
