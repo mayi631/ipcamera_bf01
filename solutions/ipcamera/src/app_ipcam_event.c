@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include "app_ipcam_event.h"
 #include "app_ipcam_settings.h"
+#include "app_ipcam_storage.h"
 
 #define LIVE_FILE "/run/ipcamera-wifi/live-mode"
 #define BOOT_CANCEL_FILE "/run/ipcamera-wifi/boot-media-cancelled"
@@ -348,7 +349,13 @@ int app_event_media(const char *directory, cJSON *event, const char *purpose, co
     cJSON_AddStringToObject(job, "fileType", !strcmp(purpose, "image") ? "jpg" : "mp4");
     cJSON_AddStringToObject(job, "state", "pending");
     cJSON_AddNumberToObject(job, "sourceSize", (double)info.st_size);
-    int error = app_event_write_json(manifest, job);
+    int video = !strcmp(purpose, "cloud_video");
+    int error = video ? app_ipcam_Storage_VideoPending(path, 1) : 0;
+    if (!error) {
+        error = app_event_write_json(manifest, job);
+        if (error && video)
+            app_ipcam_Storage_VideoPending(path, 0);
+    }
     cJSON_Delete(job);
     if (!error) {
         int wake = open(APP_UPLOAD_WAKE, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);

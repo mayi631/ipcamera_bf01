@@ -77,12 +77,12 @@ static uint64_t storage_clock(void)
     return (uint64_t)timestamp.tv_sec * 1000 + timestamp.tv_nsec / 1000000;
 }
 
-static int storage_lock(int exclusive, int *descriptor)
+static int file_lock(const char *path, int exclusive, int *descriptor)
 {
     *descriptor = -1;
     if (mkdir(STORAGE_RUN, 0700) && errno != EEXIST)
         return errno;
-    int access = open(STORAGE_RUN "/access.lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int access = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (access < 0)
         return errno;
     if (flock(access, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB)) {
@@ -92,6 +92,16 @@ static int storage_lock(int exclusive, int *descriptor)
     }
     *descriptor = access;
     return 0;
+}
+
+static int storage_lock(int exclusive, int *descriptor)
+{
+    return file_lock(STORAGE_RUN "/access.lock", exclusive, descriptor);
+}
+
+int app_ipcam_Storage_UploadLock(int *descriptor)
+{
+    return file_lock(STORAGE_RUN "/upload.lock", 0, descriptor);
 }
 
 int app_ipcam_Storage_Lock(int *descriptor)
@@ -469,16 +479,218 @@ void app_ipcam_Storage_Stop(void)
     pthread_mutex_unlock(&storage_mutex);
 }
 
-int app_ipcam_Storage_Acquire(uint64_t *generation)
+struct movie_entry {
+    unsigned int number;
+    char name[20];
+};
+
+static unsigned int movie_number(const char *name)
 {
-    if (!generation)
+    if (strncasecmp(name, "DSCF", 4) || name[4] < '0' || name[4] > '9')
+        return 0;
+    char *end;
+    unsigned long number = strtoul(name + 4, &end, 10);
+    if (!number || number >= UINT_MAX || strcasecmp(end, ".mp4") || end - name < 9 ||
+        (end - name > 9 && name[4] == '0'))
+        return 0;
+    return (unsigned int)number;
+}
+
+static void pending_path(char *marker, size_t size, unsigned int number)
+{
+    snprintf(marker, size, STORAGE_RUN "/video-%u.pending", number);
+}
+
+int app_ipcam_Storage_VideoPending(const char *path, int pending)
+{
+    if (strncmp(path, APP_STORAGE_MOVIES "/", sizeof(APP_STORAGE_MOVIES)))
+        return EINVAL;
+    unsigned int number = movie_number(path + sizeof(APP_STORAGE_MOVIES));
+    if (!number)
+        return EINVAL;
+    char marker[128];
+    pending_path(marker, sizeof(marker), number);
+    if (!pending)
+        return unlink(marker) && errno != ENOENT ? errno : 0;
+    int descriptor = open(marker, O_CREAT | O_CLOEXEC | O_WRONLY | O_NOFOLLOW, 0600);
+    if (descriptor < 0)
+        return errno;
+    close(descriptor);
+    return 0;
+}
+
+static int movie_order(const void *left, const void *right)
+{
+    const struct movie_entry *first = left, *second = right;
+    return (first->number > second->number) - (first->number < second->number);
+}
+
+static int recycle_movies(DIR *directory, dev_t device, uint64_t target, uint64_t available,
+    int (*cancelled)(void))
+{
+    struct movie_entry *movies = NULL;
+    size_t count = 0, capacity = 0;
+    int error = 0;
+    int descriptor = dirfd(directory);
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        unsigned int number = movie_number(entry->d_name);
+        if (!number || strlen(entry->d_name) >= sizeof(movies->name))
+            continue;
+        if (count == capacity) {
+            if (capacity > SIZE_MAX / 2 / sizeof(*movies)) {
+                error = ENOMEM;
+                break;
+            }
+            capacity = capacity ? capacity * 2 : 64;
+            struct movie_entry *more = realloc(movies, capacity * sizeof(*movies));
+            if (!more) {
+                error = ENOMEM;
+                break;
+            }
+            movies = more;
+        }
+        movies[count].number = number;
+        strcpy(movies[count++].name, entry->d_name);
+    }
+    if (!error && count)
+        qsort(movies, count, sizeof(*movies), movie_order);
+    size_t planned = 0;
+    uint64_t projected = available;
+    for (size_t index = 0; !error && index < count && projected < target; index++) {
+        char marker[128];
+        pending_path(marker, sizeof(marker), movies[index].number);
+        if (!access(marker, F_OK) || errno != ENOENT)
+            continue;
+        const char *name = movies[index].name;
+        struct stat info;
+        if (fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW)) {
+            error = errno;
+            break;
+        }
+        if (info.st_dev != device || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+            !(info.st_mode & S_IWUSR) || !info.st_size || !info.st_blocks)
+            continue;
+        projected += (uint64_t)info.st_blocks * 512;
+        movies[planned++] = movies[index];
+    }
+    if (!error && projected < target)
+        error = ENOSPC;
+    for (size_t index = 0; !error && index < planned && available < target; index++) {
+        if (cancelled && cancelled()) {
+            error = ECANCELED;
+            break;
+        }
+        const char *name = movies[index].name;
+        if (unlinkat(descriptor, name, 0) || fsync(descriptor)) {
+            error = errno;
+            break;
+        }
+        struct statvfs space;
+        if (fstatvfs(descriptor, &space)) {
+            error = errno;
+            break;
+        }
+        uint64_t remaining = (uint64_t)space.f_bavail * space.f_frsize;
+        fprintf(stderr, "[storage] recycle %s free=%llu->%llu target=%llu\n", name,
+            (unsigned long long)available, (unsigned long long)remaining, (unsigned long long)target);
+        if (remaining <= available)
+            error = ENOSPC;
+        available = remaining;
+    }
+    free(movies);
+    return error ? error : available < target ? ENOSPC : 0;
+}
+
+static int reclaim_storage(uint64_t target, int (*cancelled)(void))
+{
+    if (storage_total < target)
+        return ENOSPC;
+    int parent = open(APP_STORAGE_MOUNT "/DCIM", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0)
+        return errno == ENOENT ? ENOSPC : errno;
+    int descriptor = openat(parent, "MOVIE", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int error = descriptor < 0 ? errno : 0;
+    close(parent);
+    if (error)
+        return error == ENOENT ? ENOSPC : error;
+    struct stat info;
+    if (fstat(descriptor, &info) || info.st_dev != storage_card.number) {
+        close(descriptor);
+        return ENODEV;
+    }
+    DIR *directory = fdopendir(descriptor);
+    if (!directory) {
+        error = errno;
+        close(descriptor);
+        return error;
+    }
+    error = recycle_movies(directory, info.st_dev, target, storage_free, cancelled);
+    closedir(directory);
+    return error;
+}
+
+static int reserve_storage(uint64_t target, int (*cancelled)(void))
+{
+    static uint64_t retry_after, retry_generation, retry_free, retry_target;
+    if (storage_users)
+        return EBUSY;
+    if (retry_generation == storage_generation && retry_free == storage_free &&
+        target >= retry_target && storage_clock() < retry_after)
+        return ENOSPC;
+    int uploads;
+    int error = file_lock(STORAGE_RUN "/upload.lock", 1, &uploads);
+    if (error)
+        return error;
+    refresh_storage(removed_event());
+    if ((storage_ready || !strcmp(storage_state, "full")) && storage_free < target) {
+        error = reclaim_storage(target, cancelled);
+        refresh_storage(removed_event());
+        publish_status();
+        if (error && error != ECANCELED) {
+            retry_generation = storage_generation;
+            retry_free = storage_free;
+            retry_target = target;
+            retry_after = storage_clock() + 5000;
+            fprintf(stderr, "[storage] cannot reserve capture space errno=%d\n", error);
+        }
+    }
+    if (!error && (!storage_ready || storage_free < target))
+        error = storage_error ? storage_error : ENOSPC;
+    close(uploads);
+    return error;
+}
+
+int app_ipcam_Storage_Acquire(uint64_t *generation, uint64_t media_bytes, int (*cancelled)(void))
+{
+    if (!generation || media_bytes > UINT64_MAX - STORAGE_MIN_FREE)
         return EINVAL;
     pthread_mutex_lock(&storage_mutex);
-    int error = storage_started && !storage_stopping && storage_ready ? 0 :
-        (storage_error ? storage_error : ENODEV);
-    if (!error) {
-        if (!storage_users)
-            error = app_ipcam_Storage_Lock(&storage_access);
+    uint64_t target = STORAGE_MIN_FREE + media_bytes;
+    int error = 0;
+    if (!storage_started || storage_stopping || (!storage_ready && strcmp(storage_state, "full")))
+        error = storage_error ? storage_error : ENODEV;
+    else if (!storage_users)
+        error = app_ipcam_Storage_Lock(&storage_access);
+    if (!error && storage_ready) {
+        struct statvfs space;
+        if (statvfs(APP_STORAGE_MOUNT, &space))
+            error = errno;
+        else if (space.f_flag & ST_RDONLY)
+            error = EROFS;
+        else
+            storage_free = (uint64_t)space.f_bavail * space.f_frsize;
+    }
+    if (!error && (!storage_ready || storage_free < target))
+        error = reserve_storage(target, cancelled);
+    if (error && !storage_users && storage_access >= 0) {
+        close(storage_access);
+        storage_access = -1;
     }
     if (!error) {
         *generation = storage_generation;

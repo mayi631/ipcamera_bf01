@@ -1,0 +1,99 @@
+一次完整的 `wait_prov` 是 4 条 JSON。6461 发开始，主控先确认“已开始”，播完后再另报状态，6461 再确认这条状态。
+
+通道：
+
+- 6461 → 主控：SDIO 指示 `0x083B`
+- 主控 → 6461：Direct Buffer `0x003B`
+- 报文是一行 UTF-8 JSON，不带换行
+- 两边的 `id` 各自递增，互不影响
+
+
+**第 1 次 `wait_prov`**
+
+1. 6461 发给主控（开始播放）：
+
+```json
+{"cmd":"play","id":1,"action":"start","name":"wait_prov","vol":80}
+```
+
+2. 主控回给 6461（已开始，还没播完）：
+
+```json
+{"cmd":"ack","id":1,"result":0}
+```
+
+3. 主控播完后另发给 6461：
+
+```json
+{"cmd":"play","id":1,"action":"state","name":"wait_prov","state":"idle"}
+```
+
+失败时把 `state` 改成 `fail`：
+
+```json
+{"cmd":"play","id":1,"action":"state","name":"wait_prov","state":"fail"}
+```
+
+4. 6461 确认这条播完状态：
+
+```json
+{"cmd":"ack","id":1,"result":0}
+```
+
+第 2 次、第 3 次还是这 4 步，只是 6461 的 `id` 换成 `2`、`3`。主控自己的 `state` 也用自己的 `id`。
+
+---
+
+**收到配网参数后，改播 `wifi_connecting`**
+
+如果当时 `wait_prov` 还在播，6461 会先停，再开新的。
+
+1. 6461 停止当前播放：
+
+```json
+{"cmd":"play","id":4,"action":"stop"}
+```
+
+2. 主控确认已停止：
+
+```json
+{"cmd":"ack","id":4,"result":0}
+```
+
+3. 主控因被打断，再报一次空闲：
+
+```json
+{"cmd":"play","id":2,"action":"state","name":"wait_prov","state":"idle"}
+```
+
+4. 6461 确认：
+
+```json
+{"cmd":"ack","id":2,"result":0}
+```
+
+5. 6461 开始播正在连接：
+
+```json
+{"cmd":"play","id":5,"action":"start","name":"wifi_connecting","vol":80}
+```
+
+6. 主控确认已开始：
+
+```json
+{"cmd":"ack","id":5,"result":0}
+```
+
+7. 主控播完后另报：
+
+```json
+{"cmd":"play","id":3,"action":"state","name":"wifi_connecting","state":"idle"}
+```
+
+8. 6461 确认：
+
+```json
+{"cmd":"ack","id":3,"result":0}
+```
+
+`vol` 用当前 `spk_vol`，默认 80。主控未就绪时，对 `start` 回 `result` 为 2；名字不认识回 1。

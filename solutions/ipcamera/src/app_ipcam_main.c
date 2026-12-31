@@ -553,7 +553,7 @@ int main(int argc, char *argv[])
             }
 #endif
             uint64_t generation;
-            int storageError = app_ipcam_Storage_Acquire(&generation);
+            int storageError = app_ipcam_Storage_Acquire(&generation, 4 * 1024 * 1024, app_event_live);
             if (storageError) {
                 fprintf(stderr, "[storage] manual photo rejected: SD not ready, error=%d\n", storageError);
             } else {

@@ -32,7 +32,7 @@
 #define CAPTURE_TASK_ROOT CAPTURE_STORAGE "/.capture"
 #define CAPTURE_MEDIA_ROOT CAPTURE_STORAGE "/DCIM"
 #define CAPTURE_PHOTO_DIR CAPTURE_MEDIA_ROOT "/PHOTO"
-#define CAPTURE_MOVIE_DIR CAPTURE_MEDIA_ROOT "/MOVIE"
+#define CAPTURE_MOVIE_DIR APP_STORAGE_MOVIES
 
 static pthread_t capture_thread;
 static pthread_mutex_t capture_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -961,6 +961,7 @@ static void *capture_boot_run(void *opaque)
         task.seconds = policy.record_seconds < 0 ? 10 : policy.record_seconds;
     if (policy.record_seconds < 0)
         fprintf(stderr, "[capture] APP AI duration (-1) reserved; using fixed 10s until backend is implemented\n");
+    uint64_t media_bytes = (uint64_t)task.seconds * 512 * 1024 + 1024 * 1024;
 #ifdef BF01_BOOT_CAPTURE
     task_status(&task, "receiving_rtos_photos", 0);
     error = app_ipcam_BootCapture_Stage(&task.burst, capture_cancelled);
@@ -971,6 +972,8 @@ static void *capture_boot_run(void *opaque)
             error == ECANCELED ? "interrupted" : "failed", error);
         return NULL;
     }
+    for (unsigned int index = 0; index < BF01_BURST_COUNT; index++)
+        media_bytes += task.burst.images[index].size;
     if (capture_event) {
         CVI_U64 current_pts = 0;
         uint64_t first_pts = ((uint64_t)task.burst.images[0].pts_high << 32) | task.burst.images[0].pts_low;
@@ -989,9 +992,11 @@ static void *capture_boot_run(void *opaque)
         cJSON_AddNumberToObject(capture_event, "capturePtsUs", (double)first_pts);
     }
 wait_for_storage:
+#else
+    media_bytes += 4 * 1024 * 1024;
 #endif
     task_status(&task, "waiting_for_storage", 0);
-    while (app_ipcam_Storage_Acquire(&task.storage_generation) != 0) {
+    while (app_ipcam_Storage_Acquire(&task.storage_generation, media_bytes, capture_cancelled) != 0) {
         if (capture_cancelled()) {
 #ifdef BF01_BOOT_CAPTURE
             app_ipcam_BootVideo_Stop();

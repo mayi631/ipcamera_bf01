@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #define APP_STORAGE_MOUNT "/mnt/sd"
+#define APP_STORAGE_MOVIES APP_STORAGE_MOUNT "/DCIM/MOVIE"
 
 struct app_storage_status {
     char state[32];
@@ -18,7 +19,9 @@ struct app_storage_status {
 
 int app_ipcam_Storage_Start(void);
 void app_ipcam_Storage_Stop(void);
-int app_ipcam_Storage_Acquire(uint64_t *generation);
+int app_ipcam_Storage_Acquire(uint64_t *generation, uint64_t media_bytes, int (*cancelled)(void));
+int app_ipcam_Storage_UploadLock(int *descriptor);
+int app_ipcam_Storage_VideoPending(const char *path, int pending);
 int app_ipcam_Storage_Check(uint64_t generation);
 void app_ipcam_Storage_ReportError(uint64_t generation, int error);
 void app_ipcam_Storage_Release(void);

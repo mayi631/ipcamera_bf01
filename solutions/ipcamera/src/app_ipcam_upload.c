@@ -586,8 +586,11 @@ next_image:
             set_number(job, "lastError", 0);
             error = save_state(manifest, job, "done");
         }
-        if (!error)
+        if (!error) {
+            if (!strcmp(app_event_text(job, "purpose"), "cloud_video"))
+                app_ipcam_Storage_VideoPending(path, 0);
             status(job, "done", 0);
+        }
     }
     return error;
 }
@@ -596,8 +599,8 @@ static void *upload_worker(void *context)
 {
     (void)context;
     while (!stopping()) {
-        int access = -1;
-        if (!app_event_live() && !app_ipcam_Storage_Lock(&access)) {
+        int access = -1, uploads = -1;
+        if (!app_event_live() && !app_ipcam_Storage_Lock(&access) && !app_ipcam_Storage_UploadLock(&uploads)) {
             glob_t matches = {0};
             if (!glob("/mnt/sd/.capture/task_*/*.upload.json", 0, NULL, &matches)) {
                 for (size_t index = 0; index < matches.gl_pathc && !cancelled(); index++) {
@@ -620,8 +623,10 @@ static void *upload_worker(void *context)
                 }
             }
             globfree(&matches);
-            close(access);
+            close(uploads);
         }
+        if (access >= 0)
+            close(access);
         for (unsigned int interval = 0; interval < 100 && !stopping(); interval++) {
             pthread_mutex_lock(&upload_mutex);
             int ready = upload_http_ready;
