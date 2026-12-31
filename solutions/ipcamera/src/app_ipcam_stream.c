@@ -78,8 +78,47 @@ static int stream_resolve_channel(const struct app_live_size *size, unsigned int
     return ENODEV;
 }
 
+enum {
+    LIVE_STALE_US = 500000,
+    LIVE_CATCHUP_MAX_US = 1500000,
+    LIVE_CATCHUP_WINDOW_MS = 1000,
+    LIVE_IDR_INTERVAL_MS = 1500
+};
+
+struct live_sync {
+    uint64_t last_idr_ms;
+    uint64_t recovery_ms;
+    unsigned int discarded;
+    int requested;
+};
+
+static int stream_discard(struct live_sync *sync, uint64_t now, uint64_t age_us,
+    int gap, int idr, uint32_t index, VENC_CHN channel)
+{
+    int stale = age_us > LIVE_STALE_US;
+    int catchup = !gap && !idr && !sync->discarded && age_us <= LIVE_CATCHUP_MAX_US &&
+        now - sync->last_idr_ms < LIVE_CATCHUP_WINDOW_MS;
+    if (!stale && idr)
+        return 0;
+    if (!sync->discarded && !gap && (!stale || catchup))
+        return 0;
+    if (!sync->discarded) {
+        sync->recovery_ms = now;
+        fprintf(stderr, "[live] resync index=%u gap=%d age_ms=%llu\n", index, gap,
+            (unsigned long long)(age_us / 1000));
+    }
+    sync->discarded++;
+    if (!sync->requested && !stale && now - sync->last_idr_ms >= LIVE_IDR_INTERVAL_MS) {
+        int result = CVI_VENC_RequestIDR(channel, CVI_TRUE);
+        sync->requested = 1;
+        fprintf(stderr, "[live] resync request IDR index=%u rc=%d\n", index, result);
+    }
+    return 1;
+}
+
 static int stream_session(void)
 {
+    uint64_t started = stream_clock(), idr_ready = 0, rtsp_ready = 0;
     APP_VENC_CHN_CFG_S *encoder = stream_encoder(stream_channel);
     if (!encoder)
         return ENODEV;
@@ -97,8 +136,8 @@ static int stream_session(void)
     int first_frame_sent = 0;
     uint64_t previous_pts = 0;
     uint32_t previous_index = 0;
-    uint64_t recovery_started = 0;
-    unsigned int recovery_discarded = 0;
+    struct live_sync sync = { .last_idr_ms = progress };
+    int first_delta_sent = 0;
     const int codec = !error && encoder->enType == PT_H265 ? 265 : 264;
     struct live_audio *audio = NULL;
     while (!error && !stopping()) {
@@ -109,8 +148,8 @@ static int stream_session(void)
         }
         if (now - progress > (publisher ? 5000 : 10000)) {
             fprintf(stderr, "[live] phase=%s errno=%d stalled_ms=%llu discarded=%u\n",
-                recovery_started ? "resync" : (publisher ? "read-frame" : "first-frame"),
-                ETIMEDOUT, (unsigned long long)(now - progress), recovery_discarded);
+                sync.discarded ? "resync" : (publisher ? "read-frame" : "first-frame"),
+                ETIMEDOUT, (unsigned long long)(now - progress), sync.discarded);
             error = ETIMEDOUT;
             break;
         }
@@ -128,36 +167,19 @@ static int stream_session(void)
             break;
         }
         CVI_U64 current_pts = 0;
-        if (CVI_SYS_GetCurPTS(&current_pts) == CVI_SUCCESS &&
-            current_pts > frame.frameParam.framePts && current_pts - frame.frameParam.framePts > 500000) {
-            if (!recovery_started) {
-                recovery_started = stream_clock();
-                int request = CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE);
-                fprintf(stderr, "[live] stale frame age_ms=%llu index=%u request_rc=%d\n",
-                    (unsigned long long)((current_pts - frame.frameParam.framePts) / 1000),
-                    frame.frameParam.frameIndex, request);
-            }
-            recovery_discarded++;
-            continue;
-        }
+        uint64_t age_us = 0;
+        if (CVI_SYS_GetCurPTS(&current_pts) == CVI_SUCCESS && current_pts > frame.frameParam.framePts)
+            age_us = current_pts - frame.frameParam.framePts;
         uint32_t frame_index = frame.frameParam.frameIndex;
-        if (publisher && (recovery_started || frame_index != (uint32_t)(previous_index + 1u))) {
-            int idr = bf01_rtsp_publish_is_idr(codec, frame.frameBuf, frame.frameParam.frameLen);
-            if (!recovery_started) {
-                recovery_started = stream_clock();
-                int request = idr ? CVI_SUCCESS : CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE);
-                fprintf(stderr, "[live] sequence gap expected=%u received=%u idr=%d request_rc=%d\n",
-                    (uint32_t)(previous_index + 1u), frame_index, idr, request);
-            }
-            if (!idr) {
-                recovery_discarded++;
-                continue;
-            }
-        }
+        int gap = publisher && frame_index != (uint32_t)(previous_index + 1u);
+        int idr = (frame.frameParam.frameType == CVI_MEDIA_VFRAME_I || gap || sync.discarded) &&
+            bf01_rtsp_publish_is_idr(codec, frame.frameBuf, frame.frameParam.frameLen);
+        if (publisher && stream_discard(&sync, stream_clock(), age_us, gap, idr, frame_index, encoder->VencChn))
+            continue;
         if (!publisher) {
-            if (frame.frameParam.frameType != CVI_MEDIA_VFRAME_I ||
-                !bf01_rtsp_publish_is_idr(codec, frame.frameBuf, frame.frameParam.frameLen))
+            if (!idr || age_us > LIVE_STALE_US)
                 continue;
+            idr_ready = stream_clock();
             audio = app_live_audio_open(frame.frameParam.framePts, current_pts);
             if (!audio)
                 fprintf(stderr, "[live-audio] encoder unavailable; video only\n");
@@ -176,11 +198,15 @@ static int stream_session(void)
                 app_live_audio_close(audio);
                 audio = NULL;
                 error = 0;
-                CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE);
+                if (stream_clock() - sync.last_idr_ms >= LIVE_IDR_INTERVAL_MS) {
+                    CVI_VENC_RequestIDR(encoder->VencChn, CVI_TRUE);
+                    sync.last_idr_ms = stream_clock();
+                }
                 continue;
             }
             if (error)
                 break;
+            rtsp_ready = stream_clock();
         }
         if (previous_pts && frame.frameParam.framePts <= previous_pts) {
             error = EPROTO;
@@ -191,6 +217,11 @@ static int stream_session(void)
         if (error)
             break;
         if (!first_frame_sent) {
+            uint64_t sent = stream_clock();
+            fprintf(stderr, "[live] first frame sent uptime_ms=%llu idr_wait_ms=%llu audio_rtsp_ms=%llu send_ms=%llu total_ms=%llu\n",
+                (unsigned long long)sent, (unsigned long long)(idr_ready - started),
+                (unsigned long long)(rtsp_ready - idr_ready), (unsigned long long)(sent - rtsp_ready),
+                (unsigned long long)(sent - started));
             int readiness = open("/run/ipcamera-wifi/live-first-frame", O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
             if (readiness >= 0)
                 close(readiness);
@@ -198,11 +229,15 @@ static int stream_session(void)
         }
         progress = stream_clock();
         previous_index = frame_index;
-        if (recovery_started) {
-            fprintf(stderr, "[live] resynced on IDR index=%u discarded=%u elapsed_ms=%llu\n",
-                frame_index, recovery_discarded, (unsigned long long)(progress - recovery_started));
-            recovery_started = 0;
-            recovery_discarded = 0;
+        if (idr) {
+            if (sync.discarded)
+                fprintf(stderr, "[live] resynced on IDR index=%u discarded=%u requested=%d elapsed_ms=%llu\n",
+                    frame_index, sync.discarded, sync.requested, (unsigned long long)(progress - sync.recovery_ms));
+            sync = (struct live_sync){ .last_idr_ms = progress };
+        } else if (!first_delta_sent) {
+            fprintf(stderr, "[live] first delta sent index=%u age_ms=%llu total_ms=%llu\n", frame_index,
+                (unsigned long long)(age_us / 1000), (unsigned long long)(progress - started));
+            first_delta_sent = 1;
         }
         pthread_mutex_lock(&stream_mutex);
         stream_frames++;
@@ -214,8 +249,13 @@ static int stream_session(void)
                 stream_id, stream_channel, encoder->u32Width, encoder->u32Height, (unsigned long long)previous_pts);
         }
         pthread_mutex_unlock(&stream_mutex);
-        if (!stopping())
+        if (!stopping()) {
             error = app_live_audio_send(audio, publisher, previous_pts);
+            uint64_t audio_elapsed = stream_clock() - progress;
+            if (error || audio_elapsed >= 250)
+                fprintf(stderr, "[live] phase=audio-send errno=%d elapsed_ms=%llu\n",
+                    error, (unsigned long long)audio_elapsed);
+        }
     }
     app_live_audio_close(audio);
     if (error)

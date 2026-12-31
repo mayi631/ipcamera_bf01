@@ -24,6 +24,7 @@ struct rtp_track {
     uint64_t last_report;
     uint32_t packets;
     uint32_t octets;
+    uint64_t wait_ms;
 };
 
 struct bf01_rtsp_publish {
@@ -52,29 +53,40 @@ static uint64_t publish_clock(void)
     return (uint64_t)timestamp.tv_sec * 1000 + timestamp.tv_nsec / 1000000;
 }
 
-static int transfer(int descriptor, void *buffer, size_t length, int writing, uint64_t deadline)
+static int transfer_timed(int descriptor, void *buffer, size_t length, int writing, uint64_t deadline,
+    uint64_t *wait_ms)
 {
     unsigned char *cursor = buffer;
     while (length) {
         uint64_t now = publish_clock();
         if (now >= deadline)
             return ETIMEDOUT;
-        struct pollfd pending = { .fd = descriptor, .events = writing ? POLLOUT : POLLIN };
-        int ready = poll(&pending, 1, (int)(deadline - now));
-        if (ready < 0 && errno == EINTR)
+        ssize_t completed = writing ? send(descriptor, cursor, length, MSG_NOSIGNAL | MSG_DONTWAIT) :
+            recv(descriptor, cursor, length, MSG_DONTWAIT);
+        if (completed < 0 && errno == EINTR)
             continue;
-        if (ready <= 0)
-            return ready ? errno : ETIMEDOUT;
-        ssize_t completed = writing ? send(descriptor, cursor, length, MSG_NOSIGNAL) :
-            recv(descriptor, cursor, length, 0);
-        if (completed < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+        if (completed < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pending = { .fd = descriptor, .events = writing ? POLLOUT : POLLIN };
+            int ready = poll(&pending, 1, (int)(deadline - now));
+            if (ready < 0 && errno != EINTR)
+                return errno;
+            if (wait_ms)
+                *wait_ms += publish_clock() - now;
+            if (!ready)
+                return ETIMEDOUT;
             continue;
+        }
         if (completed <= 0)
             return completed ? errno : ECONNRESET;
         cursor += completed;
         length -= (size_t)completed;
     }
     return 0;
+}
+
+static int transfer(int descriptor, void *buffer, size_t length, int writing, uint64_t deadline)
+{
+    return transfer_timed(descriptor, buffer, length, writing, deadline, NULL);
 }
 
 static int connect_server(const char *url, int *descriptor)
@@ -267,7 +279,8 @@ static int request(struct bf01_rtsp_publish *publisher, const char *method,
         header_value(message, "CSeq", value, sizeof(value)) ||
         sscanf(value, "%u", &received_cseq) != 1 || received_cseq != cseq)
         return EPROTO;
-    fprintf(stderr, "[live-rtsp] %s cseq=%u status=%d\n", method, cseq, status);
+    fprintf(stderr, "[live-rtsp] %s cseq=%u status=%d elapsed_ms=%llu\n", method, cseq, status,
+        (unsigned long long)(publish_clock() - started));
     if (!header_value(message, "Content-Length", value, sizeof(value))) {
         char *end = NULL;
         unsigned long remaining = strtoul(value, &end, 10);
@@ -502,7 +515,7 @@ static int packet(struct bf01_rtsp_publish *publisher, struct rtp_track *track, 
     uint64_t idle_deadline = publish_clock() + 2000;
     if (idle_deadline > deadline)
         idle_deadline = deadline;
-    int error = transfer(publisher->descriptor, data, rtp_length + 4, 1, idle_deadline);
+    int error = transfer_timed(publisher->descriptor, data, rtp_length + 4, 1, idle_deadline, &track->wait_ms);
     if (!error) {
         track->packets++;
         track->octets += (uint32_t)(fragment_length + length);
@@ -544,6 +557,13 @@ static int sender_report(struct bf01_rtsp_publish *publisher, struct rtp_track *
     if (!publisher->have_clock || monotonic_us < publisher->clock_monotonic_us)
         return EINVAL;
     uint64_t elapsed_us = monotonic_us - publisher->clock_monotonic_us;
+    if (publisher->clock_realtime_us < 1577836800000000ULL) {
+        struct timespec wall;
+        if (!clock_gettime(CLOCK_REALTIME, &wall) && wall.tv_sec >= 1577836800) {
+            publisher->clock_realtime_us = (uint64_t)wall.tv_sec * 1000000 + wall.tv_nsec / 1000 - elapsed_us;
+            fprintf(stderr, "[live-rtsp] RTCP clock synchronized\n");
+        }
+    }
     uint64_t realtime_us = publisher->clock_realtime_us + elapsed_us;
     uint32_t timestamp = rtp_timestamp(publisher, track, publisher->clock_pts + elapsed_us);
     uint32_t fields[] = {
@@ -649,6 +669,8 @@ int bf01_rtsp_publish_frame(struct bf01_rtsp_publish *publisher,
         return EPROTO;
     uint64_t started = publish_clock();
     uint64_t deadline = started + 5000;
+    uint32_t base_packets = publisher->video.packets;
+    uint64_t base_wait = publisher->video.wait_ms;
     while (offset < length) {
         size_t begin = offset + prefix;
         offset = start_code(frame, length, begin, &prefix);
@@ -685,7 +707,13 @@ int bf01_rtsp_publish_frame(struct bf01_rtsp_publish *publisher,
             return error;
         }
     }
+    uint64_t sent = publish_clock();
     int error = sender_report(publisher, &publisher->video);
+    uint64_t reported = publish_clock();
+    if (!base_packets || reported - started >= 250)
+        fprintf(stderr, "[live-rtsp] frame_bytes=%zu packets=%u rtp_ms=%llu socket_wait_ms=%llu rtcp_ms=%llu\n",
+            length, publisher->video.packets - base_packets, (unsigned long long)(sent - started),
+            (unsigned long long)(publisher->video.wait_ms - base_wait), (unsigned long long)(reported - sent));
     if (error)
         fprintf(stderr, "[live-rtsp] phase=rtcp-send errno=%d elapsed_ms=%llu\n",
             error, (unsigned long long)(publish_clock() - started));
