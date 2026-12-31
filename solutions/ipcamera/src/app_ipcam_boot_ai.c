@@ -100,6 +100,11 @@ static uint64_t monotonic_us(void)
     return (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
+static void ai_stage(const char *stage)
+{
+    fprintf(stderr, "[boot-ai] %s uptime_ms=%llu\n", stage, (unsigned long long)(monotonic_us() / 1000));
+}
+
 static int interrupted(void)
 {
     if (app_event_boot_cancelled())
@@ -471,6 +476,7 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
     int error = preflight(&job->frame);
     if (error)
         return error;
+    ai_stage("loading runtime");
     void *library = dlopen("libcviruntime.so", RTLD_NOW | RTLD_LOCAL);
     if (!library) {
         fprintf(stderr, "[boot-ai] runtime load failed: %s\n", dlerror());
@@ -495,6 +501,7 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
         error = ECANCELED;
         goto done;
     }
+    ai_stage("registering model");
     if (runtime.register_model(job->model, &model) != 0) {
         error = EIO;
         goto done;
@@ -503,6 +510,7 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
         error = ECANCELED;
         goto done;
     }
+    ai_stage("model ready");
     CVI_TENSOR *inputs = NULL;
     CVI_TENSOR *outputs = NULL;
     int32_t input_count = 0, output_count = 0;
@@ -530,11 +538,17 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
         error = ENXIO;
         goto done;
     }
+#if !BF01_BOOT_AI_TEST_INPUT
+    float normalized[256];
+    for (unsigned int value = 0; value < 256; value++)
+        normalized[value] = value / 255.0f;
+#endif
     for (unsigned int index = 0; index < BF01_BURST_COUNT; index++) {
         if (interrupted()) {
             error = ECANCELED;
             goto done;
         }
+        uint64_t input_started = monotonic_us();
 #if BF01_BOOT_AI_TEST_INPUT
         error = read_test_input(job->test_image[index], input);
         if (error)
@@ -546,7 +560,7 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
             goto done;
         }
         for (unsigned int pixel = 0; pixel < BF01_AI_IMAGE_SIZE; pixel++)
-            input[pixel] = image[pixel] / 255.0f;
+            input[pixel] = normalized[image[pixel]];
         if (CVI_SYS_Munmap(image, job->frame.image_size) != CVI_SUCCESS) {
             error = EIO;
             goto done;
@@ -557,16 +571,20 @@ static int infer_frame(const struct ai_job *job, struct ai_result *result)
             error = EIO;
             goto done;
         }
-        result->forward_us += (uint32_t)(monotonic_us() - started);
+        uint32_t forward_us = (uint32_t)(monotonic_us() - started);
+        result->forward_us += forward_us;
         detection_scores(output, &result->scores[index], &result->squirrel_scores[index]);
         result->processed++;
-        fprintf(stderr, "[boot-ai] photo=%u pts=%llu bird=%.4f squirrel=%.4f\n", index + 1,
-            (unsigned long long)frame_pts(&job->frame.frames[index]), result->scores[index], result->squirrel_scores[index]);
+        fprintf(stderr, "[boot-ai] photo=%u pts=%llu bird=%.4f squirrel=%.4f input_us=%llu forward_us=%u\n", index + 1,
+            (unsigned long long)frame_pts(&job->frame.frames[index]), result->scores[index], result->squirrel_scores[index],
+            (unsigned long long)(started - input_started), forward_us);
     }
 done:
+    ai_stage("cleanup start");
     if (model && runtime.cleanup(model) != 0)
         error = EIO;
     dlclose(library);
+    ai_stage("cleanup complete");
     return error;
 }
 
@@ -606,6 +624,7 @@ int app_ipcam_BootAi_Worker(void)
     setrlimit(RLIMIT_CORE, &core_limit);
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() == 1)
         return EXIT_FAILURE;
+    ai_stage("worker entry");
     struct ai_job job;
     struct ai_result result = {.magic = BF01_AI_MAGIC, .class_id = -1};
     int error = transfer(3, &job, sizeof(job), 0);
@@ -812,7 +831,9 @@ int app_ipcam_BootAi_Run(void)
         error = preflight(&job.frame);
     if (!error) {
         report("recognizing", 0, &result, &job);
+        ai_stage("starting worker");
         error = run_worker(&job, &result, deadline);
+        ai_stage("worker returned");
     }
     if (!error && interrupted())
         error = ECANCELED;
