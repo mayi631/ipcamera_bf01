@@ -9,6 +9,14 @@
 #include "cvi_sys.h"
 
 #define PCM_QUEUE_FRAMES 64
+#define LIVE_QUEUE_FRAMES 5
+
+static uint64_t capture_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
 static pthread_mutex_t sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int sdk_users;
@@ -54,6 +62,9 @@ static void *capture_pcm(void *unused)
     uint64_t samples = 0;
     uint64_t last_received = 0;
     uint64_t generation = 0;
+    unsigned int missed = 0;
+    unsigned int invalid = 0;
+    unsigned int dropped = 0;
     while (1) {
         pthread_mutex_lock(&pcm.mutex);
         int running = pcm.running;
@@ -62,17 +73,34 @@ static void *capture_pcm(void *unused)
             break;
         AUDIO_FRAME_S frame = {0};
         AEC_FRAME_S reference = {0};
-        if (CVI_AI_GetFrame(config->u32AiDevId, config->u32AiChn, &frame, &reference, 100) != CVI_SUCCESS) {
+        uint64_t started = capture_ms();
+        int result = CVI_AI_GetFrame(config->u32AiDevId, config->u32AiChn, &frame, &reference, 100);
+        uint64_t waited = capture_ms() - started;
+        if (result != CVI_SUCCESS) {
+            if (++missed == 1 || missed % 100 == 0)
+                fprintf(stderr, "[audio] GetFrame rc=%d wait_ms=%llu consecutive=%u\n",
+                    result, (unsigned long long)waited, missed);
             usleep(10000);
             continue;
         }
+        if (missed || waited > 500)
+            fprintf(stderr, "[audio] GetFrame resumed wait_ms=%llu missed=%u\n",
+                (unsigned long long)waited, missed);
+        missed = 0;
         CVI_U64 now = 0;
         int error = 0;
         if (!frame.u64VirAddr[0] || !frame.u32Len || frame.u32Len > APP_AUDIO_PCM_SAMPLES ||
-            frame.enBitwidth != AUDIO_BIT_WIDTH_16 || frame.enSoundmode != AUDIO_SOUND_MODE_MONO ||
-            CVI_SYS_GetCurPTS(&now) != CVI_SUCCESS) {
+            frame.enBitwidth != AUDIO_BIT_WIDTH_16 || frame.enSoundmode != AUDIO_SOUND_MODE_MONO) {
+            if (++invalid == 1 || invalid % 100 == 0)
+                fprintf(stderr, "[audio] invalid PCM buffer=%d samples=%u width=%d mode=%d wait_ms=%llu\n",
+                    !!frame.u64VirAddr[0], frame.u32Len, frame.enBitwidth, frame.enSoundmode,
+                    (unsigned long long)waited);
+            error = EIO;
+        } else if (CVI_SYS_GetCurPTS(&now) != CVI_SUCCESS) {
+            fprintf(stderr, "[audio] PCM clock unavailable\n");
             error = EIO;
         } else {
+            invalid = 0;
             uint64_t duration = (uint64_t)frame.u32Len * 1000000 / config->enSamplerate;
             pthread_mutex_lock(&pcm.mutex);
             if (generation != pcm.generation) {
@@ -80,12 +108,21 @@ static void *capture_pcm(void *unused)
                 origin = 0;
                 samples = 0;
             }
-            if (!origin) {
+            int gap = origin && (now <= last_received || now - last_received > 500000);
+            int live = pcm.live && pcm.recording;
+            if (!origin || (gap && live)) {
                 origin = now > duration ? now - duration : 0;
-            } else if (now <= last_received || now - last_received > 500000) {
+                if (gap)
+                    pcm.count = 0;
+            } else if (gap) {
                 error = EIO;
             }
             if (pcm.recording && !pcm.error) {
+                if (live && pcm.count >= LIVE_QUEUE_FRAMES) {
+                    pcm.head = (pcm.head + 1) % PCM_QUEUE_FRAMES;
+                    pcm.count--;
+                    dropped++;
+                }
                 if (error || pcm.count == PCM_QUEUE_FRAMES) {
                     pcm.error = error ? error : EOVERFLOW;
                 } else {
@@ -99,20 +136,29 @@ static void *capture_pcm(void *unused)
                 }
             }
             pthread_mutex_unlock(&pcm.mutex);
+            if (gap)
+                fprintf(stderr, "[audio] PCM gap live=%d prev_us=%llu now_us=%llu wait_ms=%llu\n",
+                    live, (unsigned long long)last_received, (unsigned long long)now,
+                    (unsigned long long)waited);
             samples += frame.u32Len;
             last_received = now;
         }
-        if (CVI_AI_ReleaseFrame(config->u32AiDevId, config->u32AiChn, &frame, &reference) != CVI_SUCCESS)
+        result = CVI_AI_ReleaseFrame(config->u32AiDevId, config->u32AiChn, &frame, &reference);
+        if (result != CVI_SUCCESS) {
+            fprintf(stderr, "[audio] ReleaseFrame rc=%d\n", result);
             error = EIO;
+        }
         if (error) {
             pthread_mutex_lock(&pcm.mutex);
-            if (pcm.recording)
+            if (pcm.recording && (!pcm.live || result != CVI_SUCCESS))
                 pcm.error = error;
             pthread_mutex_unlock(&pcm.mutex);
             origin = 0;
             samples = 0;
         }
     }
+    if (dropped)
+        fprintf(stderr, "[audio] live PCM dropped=%u\n", dropped);
     return NULL;
 }
 
@@ -189,11 +235,19 @@ int app_ipcam_Audio_CaptureUnInit(void)
     pcm.recording = 0;
     pcm.running = 0;
     pthread_mutex_unlock(&pcm.mutex);
+    uint64_t started = capture_ms();
     pthread_join(pcm.thread, NULL);
+    uint64_t joined = capture_ms();
     APP_AUDIO_CFG_S *config = &parameters->astAudioCfg;
     int result = CVI_AI_DisableChn(config->u32AiDevId, config->u32AiChn);
+    uint64_t channel = capture_ms();
     int disabled = CVI_AI_Disable(config->u32AiDevId);
+    uint64_t device = capture_ms();
     int deinit = app_ipcam_Audio_SdkRelease();
+    fprintf(stderr, "[audio] MIC stop join_ms=%llu channel_ms=%llu disable_ms=%llu sdk_ms=%llu rc=%d/%d/%d\n",
+        (unsigned long long)(joined - started), (unsigned long long)(channel - joined),
+        (unsigned long long)(device - channel), (unsigned long long)(capture_ms() - device),
+        result, disabled, deinit);
     parameters->bInit = false;
     return result ? result : (disabled ? disabled : deinit);
 }
